@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
 #[derive(Default)]
@@ -58,7 +59,7 @@ impl Metrics {
     }
 
     /// `spans` is how many were sent and dropped, when tracing is on.
-    pub fn render(&self, spans: Option<(u64, u64)>) -> String {
+    pub fn render(&self, spans: Option<(u64, u64)>, guard: Option<&Guard>) -> String {
         let mut text = Text::default();
         let counts = self.counts();
         let name = "goodshed_requests_total";
@@ -92,6 +93,9 @@ impl Metrics {
             for (tenant, value) in values {
                 text.sample(&name, &format!("tenant=\"{tenant}\""), value);
             }
+        }
+        if let Some(guard) = guard {
+            guard.metrics("goodshed", &mut text);
         }
         if let Some((exported, dropped)) = spans {
             let name = "goodshed_spans_total";

@@ -5,15 +5,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, Check, TracingFile};
+use telegraph::config::{address, duration, parse, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
+use telegraph::guard::Settings;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
-    /// Whoever has it may do everything. Without one, only this machine can reach goodshed, and
-    /// everyone on it may.
+    /// Whoever has it may do everything. Without it and without stationmaster, only this machine can
+    /// reach goodshed, and everyone on it may.
     pub password: Option<String>,
+    /// Whose policies decide who may do what.
+    pub stationmaster: Option<Settings>,
     pub storage: PathBuf,
     /// How long a file stays that no image uses, and an upload that nobody goes on with.
     pub keep_unused: Duration,
@@ -30,6 +33,7 @@ struct File {
     server: ServerFile,
     #[serde(default)]
     storage: StorageFile,
+    stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
 }
@@ -57,9 +61,15 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let has_password = file.server.password.is_some();
     let password = file.server.password;
     let password = password.and_then(|text| check.token("server.password", &text));
-    if !has_password && !listen.ip().is_loopback() {
-        let problem =
-            "is needed, as other machines can reach goodshed. Without one, listen on 127.0.0.1";
+    let asks = file.stationmaster.is_some();
+    let stationmaster = check.stationmaster(file.stationmaster);
+    if has_password && asks {
+        let problem = "cannot be used with stationmaster, as its holder may do everything";
+        check.fail("server.password", problem);
+    }
+    if !has_password && !asks && !listen.ip().is_loopback() {
+        let problem = "is needed, or stationmaster, as other machines can reach goodshed. Without \
+                       either, listen on 127.0.0.1";
         check.fail("server.password", problem);
     }
     let storage = "/var/lib/goodshed".into();
@@ -76,6 +86,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     check.finish(Config {
         listen,
         password,
+        stationmaster,
         storage,
         keep_unused,
         tracing,

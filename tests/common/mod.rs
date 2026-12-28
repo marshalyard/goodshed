@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod station;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -101,9 +103,14 @@ impl Shed {
 
     /// `storage` is more for that section of the config.
     pub fn start(folder: TempDir, server: &str, storage: &str) -> Self {
+        Self::with(folder, server, storage, "")
+    }
+
+    /// `more` is for the end of the config.
+    pub fn with(folder: TempDir, server: &str, storage: &str, more: &str) -> Self {
         let path = |name: &str| folder.path().join(name);
         let config = format!(
-            "server: {{ listen: '127.0.0.1:0' {server} }}\nstorage: {{ path: '{}' {storage} }}\n",
+            "server: {{ listen: '127.0.0.1:0' {server} }}\nstorage: {{ path: '{}' {storage} }}\n{more}",
             path("data").display()
         );
         std::fs::write(path("config.yaml"), config).unwrap();
@@ -134,6 +141,11 @@ impl Shed {
             child,
             address,
         }
+    }
+
+    /// Its folder, for another one to start with. This one has to be stopped.
+    pub fn leave(&mut self) -> TempDir {
+        std::mem::replace(&mut self.folder, tempfile::tempdir().unwrap())
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -245,6 +257,5 @@ pub fn unfinished(shed: &Shed, tenant: &str) -> usize {
 pub fn kill(mut shed: Shed) -> Shed {
     shed.child.kill().unwrap();
     shed.child.wait().unwrap();
-    let folder = std::mem::replace(&mut shed.folder, tempfile::tempdir().unwrap());
-    Shed::start(folder, "", "")
+    Shed::start(shed.leave(), "", "")
 }

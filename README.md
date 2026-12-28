@@ -8,8 +8,9 @@ digest. It follows the
 `docker push` uses.
 
 > **Status: early.** `docker push` and `docker pull` work, images can be deleted, and unused files are cleaned
-> up. But one password is for everyone, there are no limits on space, and roundhouse does not fetch functions from
-> it yet. So use it only on your own machine. The [design](https://marshalyard.github.io/docs/design/goodshed.html)
+> up. [stationmaster](https://github.com/marshalyard/stationmaster) decides who may do what. But there are no limits on
+> space, and roundhouse does not fetch functions from it yet. So let only those use it whom you trust with your disk.
+> The [design](https://marshalyard.github.io/docs/design/goodshed.html)
 > says what comes next.
 
 ## Run it
@@ -36,17 +37,56 @@ docker pull localhost:8070/shop/alpine:v1
 `goodshed check <config.yaml>` only checks a config. Every setting is in
 [the example](goodshed.example.yaml).
 
-- **A password** in `server.password` lets its holder do everything. Clients send it as HTTP Basic, with any user
-  name, so `docker login` works. Without a password, goodshed only starts if it listens on its own machine.
-- **Put a proxy with TLS in front** if it is reached over a network. The password can be read on the way
+- **Without stationmaster,** a password in `server.password` lets its holder do everything. Clients send it as HTTP
+  Basic, with any user name, so `docker login` works. Without either, goodshed only starts if it listens on
+  its own machine.
+- **Put a proxy with TLS in front** if it is reached over a network. The password or the token can be read on the way
   otherwise, and Docker refuses to use plain HTTP except on `localhost`.
 - A change of the config needs a restart. `SIGTERM` lets what is being sent finish, for up to 25 seconds.
+
+## Who may do what
+
+With a `stationmaster` section in the config, policies decide. [How to connect a
+component](https://github.com/marshalyard/stationmaster#connecting-a-component) is said there; goodshed prints its
+name and public key when it starts. Then sign in with a token of your account:
+
+```sh
+stationmaster token --for goodshed | docker login localhost:8070 -u token --password-stdin
+```
+
+It is valid for an hour. Then sign in again and repeat the push: files that arrived are not sent twice.
+
+| Action | Allows |
+|---|---|
+| `goodshed:PullImage` | reading images, files and tags |
+| `goodshed:PushImage` | uploading files, storing images, and setting or moving a tag |
+| `goodshed:DeleteImage` | deleting images, tags and files |
+
+```yaml
+kind: Policy
+name: push-resize
+tenant: shop
+statements:
+  - effect: allow
+    actions: ["goodshed:PullImage", "goodshed:PushImage"]
+    resources: ["goodshed:shop:repository/resize"]
+```
+
+- **`docker push` needs both of the first two,** as it looks first at what is there.
+- **Whoever may push decides what a function does** once that code is deployed.
+- **A function may pull the code of its own tenant** without a policy, unless one denies it. So keep secrets out of
+  code.
+- **Every request is checked,** so removing an account or its policy ends its access at once, whatever its token says.
+  A download or an upload that has begun is finished.
+- **A refusal does not say whether there is such a repository.**
+- Other tools send the token in `Authorization: Bearer` or `Marshalyard-Token`.
+- While stationmaster is down, goodshed decides with its copy of the policies. Until it has one, it answers `503`.
 
 ## What it answers
 
 | Address | Gives |
 |---|---|
-| `GET /v2/` | `200`, if the password is right |
+| `GET /v2/` | `200`, if the caller is known |
 | `GET /v2/<name>/manifests/<tag or digest>` | an image: the document that lists its files |
 | `GET /v2/<name>/blobs/<digest>` | a file, or a part of it with `Range` |
 | `GET /v2/<name>/tags/list` | the tags, up to 1,000 at once; `n` and `last` ask for others |
@@ -88,9 +128,10 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 
 ## Operating it
 
-- Everything is in `storage.path`: a folder for each tenant, with its files and a SQLite database. Only one
+- Everything is in `storage.path`: a folder for each tenant, with its files and a SQLite database. With
+  stationmaster, `identity.key` is there too, which is secret, and the copy of the policies. Only one
   goodshed can use it at a time.
-- `GET /healthz` and `/readyz` answer `200`. `/metrics` is in the Prometheus format. These need no password, so
+- `GET /healthz` and `/readyz` answer `200`. `/metrics` is in the Prometheus format. They answer everyone, so
   limit who can reach them.
 - A file that is missing on disk or has the wrong size is answered with `500`, and the log says which. Clients
   compare the digest themselves.
@@ -104,9 +145,13 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 | `goodshed_received_bytes_total` | bytes received, by `tenant` |
 | `goodshed_deletes_total` | images deleted, by `tenant` |
 | `goodshed_cleaned_bytes_total` | bytes of unused files deleted, by `tenant` |
+| `goodshed_access_checks_total` | requests that were checked, by `result`: `allowed`, `denied`, or `unknown` callers |
+| `goodshed_stationmaster_connected` | whether stationmaster can be reached: 1 or 0 |
+| `goodshed_policies_age_seconds` | for how long the copy of the policies may have been out of date |
+| `goodshed_policies_refused` | changes from stationmaster that could not be used |
 | `goodshed_spans_total` | spans that were sent or dropped, if tracing is on |
 
-- Every push and deletion is written to the log, and so is what is cleaned up. That happens once an hour, while goodshed
+- Every push and deletion is written to the log, with who did it if stationmaster is asked, and so is what is cleaned up. That happens once an hour, while goodshed
   runs.
 - At most 128 connections are served at once. A client that sends nothing, or takes nothing of what is sent, for
   30 seconds is disconnected.
@@ -123,7 +168,7 @@ every change.
 
 ## Next
 
-1. Tenants, with stationmaster's policies and limits.
+1. Limits on the space of each tenant.
 2. roundhouse fetches functions from here.
 
 ## License

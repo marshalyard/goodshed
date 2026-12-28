@@ -1,11 +1,17 @@
 # Every setting. The values shown are the defaults, except where noted. `${NAME}` is replaced by an
 # environment variable and `${file:/path}` by a file's contents.
 server:
-  listen: 127.0.0.1:8070        # default 0.0.0.0:8070, which needs a password
+  listen: 127.0.0.1:8070        # default 0.0.0.0:8070, which needs a password or stationmaster
   # password: "${GOODSHED_PASSWORD}"  # whoever has it may do everything; the user name does not matter
 storage:
   path: ./target/storage        # default /var/lib/goodshed
   keep_unused: 24h              # how long files stay that no image uses, and uploads that broke off
+# Off unless set. Then stationmaster's policies decide who may do what, and there can be no password.
+# stationmaster:
+#   url: http://localhost:8060
+#   public_key: "3f9a..."       # 64 hexadecimal digits; stationmaster prints it when it starts
+#   name: goodshed-2            # default goodshed; needed if there are several
+#   max_age: 24h                # default no limit; refuse everyone if the permissions are older
 # Off unless set. A span for each request goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces

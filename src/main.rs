@@ -2,10 +2,13 @@
 
 use std::process::ExitCode;
 
+use telegraph::connection::Times;
+use telegraph::guard::Guard;
 use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
+use goodshed::access::Access;
 use goodshed::config::Config;
 use goodshed::server::Server;
 use goodshed::store::Store;
@@ -65,10 +68,22 @@ async fn serve(config: Config, store: Store) -> Result<(), String> {
             .map_err(|error| error.to_string())?,
         None => Tracer::off(),
     };
-    if config.password.is_none() {
-        eprintln!("warning: no password is set, so everyone on this machine may use goodshed");
-    }
-    let server = Server::bind(&config, store, tracer.clone())
+    let access = match (&config.stationmaster, &config.password) {
+        (Some(settings), _) => {
+            let opened = Guard::open("goodshed", settings, &config.storage, Times::default());
+            let (guard, follow) = opened.await.map_err(|error| error.to_string())?;
+            tokio::spawn(follow);
+            let me = guard.identity();
+            eprintln!("{} has the public key {}", me.name, me.key.public());
+            Access::Policies(Box::new(guard))
+        }
+        (None, Some(password)) => Access::Password(password.clone()),
+        (None, None) => {
+            eprintln!("warning: no password is set, so everyone on this machine may use goodshed");
+            Access::Everyone
+        }
+    };
+    let server = Server::bind(&config, access, store, tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.

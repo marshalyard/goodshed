@@ -29,9 +29,22 @@ fn the_example_is_a_good_config() {
             _ => format!("{line}\n"),
         })
         .collect();
-    let config = load(&all, &|_| Some("x".into())).unwrap();
-    assert_eq!(config.password.as_deref(), Some("x"));
-    assert!(config.tracing.is_some());
+    let all = all.replace("3f9a...", &"ab".repeat(32));
+    let env = |_: &str| Some("x".to_string());
+    let both = load(&all, &env).unwrap_err().to_string();
+    assert!(
+        both.starts_with("server.password: cannot be used with"),
+        "{both}"
+    );
+    assert_eq!(both.trim().lines().count(), 1, "{both}");
+    let password = all.find("  password:").unwrap();
+    let end = password + all[password..].find('\n').unwrap();
+    let config = load(&format!("{}{}", &all[..password], &all[end..]), &env).unwrap();
+    assert_eq!(
+        config.stationmaster.unwrap().name.as_deref(),
+        Some("goodshed-2")
+    );
+    assert!(config.password.is_none() && config.tracing.is_some());
 }
 
 #[test]
@@ -50,6 +63,10 @@ fn without_a_password_only_this_machine_can_be_served() {
         "server: { listen: '127.0.0.1:1' }",
         "server: { listen: '[::1]:1' }",
         "server: { password: '${SECRET}' }",
+        &format!(
+            "stationmaster: {{ url: 'http://x', public_key: '{}' }}",
+            "ab".repeat(32)
+        ),
     ] {
         assert_eq!(problems(closed), "", "{closed}");
     }

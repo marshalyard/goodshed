@@ -5,22 +5,22 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_RANGES, ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE,
-    LINK, LOCATION, RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, ALLOW, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, LINK, LOCATION,
+    RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Incoming;
 use serde_json::json;
-use telegraph::server::{answer, operate, same_token, serve};
+use telegraph::server::{answer, operate, serve};
 use telegraph::trace::{Context, Kind as SpanKind, Tracer};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::time::{sleep, timeout};
 
+use crate::access::{Access, Caller, No, DELETE, PULL, PUSH};
 use crate::clean::{Cleaned, Deleted};
 use crate::config::Config;
 use crate::image::Image;
@@ -55,7 +55,7 @@ pub struct Server {
 
 struct Shared {
     store: Store,
-    password: Option<String>,
+    access: Access,
     metrics: Metrics,
     tracer: Tracer,
 }
@@ -66,7 +66,7 @@ type Answer = Response<Either<Full<Bytes>, Sending>>;
 /// What an address names.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    /// Asked for to see whether this is a registry, and whether the password is right.
+    /// Asked for to see whether this is a registry, and whether the caller is known.
     Api,
     File(Digest),
     Image(Reference),
@@ -88,12 +88,22 @@ impl Target {
             Self::Upload(_) => "GET, PATCH, PUT, DELETE",
         }
     }
+
+    /// What a caller needs to be allowed.
+    fn action(&self, method: &Method) -> &'static str {
+        match (self, method) {
+            (Self::Uploads | Self::Upload(_), _) | (_, &Method::PUT) => PUSH,
+            (_, &Method::DELETE) => DELETE,
+            _ => PULL,
+        }
+    }
 }
 
 /// A request, without its body.
 struct Asked<'a> {
     shared: &'a Arc<Shared>,
     head: &'a http::request::Parts,
+    caller: Caller,
     repository: Repository,
     /// The start of the repository's addresses, as the client writes it: with the tenant `default` or
     /// without.
@@ -137,11 +147,16 @@ impl Arriving {
 }
 
 impl Server {
-    pub async fn bind(config: &Config, store: Store, tracer: Tracer) -> io::Result<Self> {
+    pub async fn bind(
+        config: &Config,
+        access: Access,
+        store: Store,
+        tracer: Tracer,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen).await?;
         let shared = Arc::new(Shared {
             store,
-            password: config.password.clone(),
+            access,
             metrics: Metrics::default(),
             tracer,
         });
@@ -207,7 +222,10 @@ async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
 }
 
 async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
-    let metrics = || shared.metrics.render(shared.tracer.counts());
+    let metrics = || {
+        let guard = shared.access.guard();
+        shared.metrics.render(shared.tracer.counts(), guard)
+    };
     if let Some(answer) = operate(&request, || Ok(()), metrics) {
         return answer.map(Either::Left);
     }
@@ -218,10 +236,10 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
         .start_span("request", SpanKind::Server, parent);
     let work = {
         let shared = shared.clone();
-        let (head, body) = request.into_parts();
+        let (mut head, body) = request.into_parts();
         let runtime = Handle::current();
         // The database and the files are used here.
-        tokio::task::spawn_blocking(move || handle(&shared, &head, Arriving { body, runtime }))
+        tokio::task::spawn_blocking(move || handle(&shared, &mut head, Arriving { body, runtime }))
     };
     let answer = work.await.unwrap_or_else(|problem| {
         Err(failed(problem.to_string())) // It panicked.
@@ -244,19 +262,12 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
 
 fn handle(
     shared: &Arc<Shared>,
-    head: &http::request::Parts,
+    head: &mut http::request::Parts,
     body: Arriving,
 ) -> Result<Answer, Refusal> {
     // Before anything else, so that a stranger learns nothing of what there is.
-    if let Some(password) = &shared.password {
-        if !knows(&head.headers, password) {
-            let text = "the password is missing or wrong";
-            let how = "Basic realm=\"goodshed\"".into();
-            return Err(
-                refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", text).with(WWW_AUTHENTICATE, how)
-            );
-        }
-    }
+    let caller = shared.access.caller(&mut head.headers).map_err(refused)?;
+    let head = &*head;
     let (name, target) = target(head.uri.path())?;
     let methods = target.methods();
     if !methods.split(", ").any(|one| head.method == one) {
@@ -267,12 +278,18 @@ fn handle(
     if target == Target::Api {
         return Ok(json_answer(&json!({})));
     }
+    let repository = name.parse();
+    let repository =
+        repository.map_err(|text| refuse(StatusCode::BAD_REQUEST, "NAME_INVALID", text))?;
+    // Before looking, so that a refusal does not say what there is.
+    let action = target.action(&head.method);
+    let allowed = shared.access.allow(&caller, action, &repository);
+    allowed.map_err(refused)?;
     let asked = Asked {
         shared,
         head,
-        repository: name
-            .parse()
-            .map_err(|text| refuse(StatusCode::BAD_REQUEST, "NAME_INVALID", text))?,
+        caller,
+        repository,
         base: format!("{API}{name}"),
         query: query(head.uri.query().unwrap_or("")),
     };
@@ -391,8 +408,11 @@ impl Asked<'_> {
         if let (Some(file), Some(from)) = (self.says("mount"), self.says("from")) {
             // Whatever is wrong with these, the client can upload the file.
             if let (Ok(file), Ok(from)) = (file.parse(), from.parse()) {
-                let mounted = store.mount(&self.repository, &from, &file);
-                if mounted.map_err(failed)? {
+                if self.may_take(&from)
+                    && store
+                        .mount(&self.repository, &from, &file)
+                        .map_err(failed)?
+                {
                     return Ok(self.stored("blobs", &file));
                 }
             }
@@ -415,6 +435,12 @@ impl Asked<'_> {
             return Err(refusal);
         }
         self.keep(upload, &digest)
+    }
+
+    /// Whether the caller may read the files of another repository. Tenants never share any.
+    fn may_take(&self, from: &Repository) -> bool {
+        let access = &self.shared.access;
+        from.tenant() == self.repository.tenant() && access.allow(&self.caller, PULL, from).is_ok()
     }
 
     fn progress(&self, id: &str) -> Result<Answer, Refusal> {
@@ -556,7 +582,8 @@ impl Asked<'_> {
         }
         self.shared.metrics.pushed(tenant);
         let tags: Vec<_> = tags.iter().map(Tag::as_str).collect();
-        eprintln!("pushed {}@{digest} as {tags:?}", self.repository);
+        let by = self.caller.by();
+        eprintln!("pushed {}@{digest} as {tags:?}{by}", self.repository);
         let mut answer = self.stored("manifests", &digest);
         if let Some(subject) = &image.subject {
             answer = with(answer, &OCI_SUBJECT, &subject.to_string());
@@ -571,20 +598,22 @@ impl Asked<'_> {
     fn delete_file(&self, digest: &Digest) -> Result<Answer, Refusal> {
         let deleted = self.shared.store.delete_file(&self.repository, digest);
         self.deleted(&deleted.map_err(failed)?, "BLOB_UNKNOWN", "file")?;
-        eprintln!("deleted the file {digest} from {}", self.repository);
+        let by = self.caller.by();
+        eprintln!("deleted the file {digest} from {}{by}", self.repository);
         Ok(empty(StatusCode::ACCEPTED))
     }
 
     fn delete_image(&self, reference: &Reference) -> Result<Answer, Refusal> {
         let deleted = self.shared.store.delete_image(&self.repository, reference);
         self.deleted(&deleted.map_err(failed)?, "MANIFEST_UNKNOWN", "image")?;
+        let by = self.caller.by();
         match reference {
             Reference::Tag(tag) => {
-                eprintln!("deleted the tag {}:{}", self.repository, tag.as_str())
+                eprintln!("deleted the tag {}:{}{by}", self.repository, tag.as_str())
             }
             Reference::Digest(digest) => {
                 self.shared.metrics.deleted(self.repository.tenant());
-                eprintln!("deleted {}@{digest}", self.repository);
+                eprintln!("deleted {}@{digest}{by}", self.repository);
             }
         }
         Ok(empty(StatusCode::ACCEPTED))
@@ -776,24 +805,25 @@ fn encode(text: &str) -> String {
     })
 }
 
-/// Whether a caller has the password. The name that comes with it does not matter.
-fn knows(headers: &HeaderMap, password: &str) -> bool {
-    let given = headers.get(AUTHORIZATION).and_then(|value| {
-        let (scheme, value) = value.to_str().ok()?.split_once(' ')?;
-        let value = scheme.eq_ignore_ascii_case("basic").then_some(value)?;
-        let both = BASE64_STANDARD.decode(value.trim()).ok()?;
-        let colon = both.iter().position(|byte| *byte == b':')?;
-        Some(both[colon + 1..].to_vec())
-    });
-    given.is_some_and(|given| same_token(&given, password))
-}
-
 fn refuse(status: StatusCode, code: &'static str, text: &str) -> Refusal {
     Refusal {
         status,
         code,
         text: text.into(),
         headers: Vec::new(),
+    }
+}
+
+/// What the shared rules say, in the words of the standard.
+fn refused((status, text): No) -> Refusal {
+    match status {
+        // `docker` then says to sign in.
+        StatusCode::UNAUTHORIZED => {
+            let how = "Basic realm=\"goodshed\"".into();
+            refuse(status, "UNAUTHORIZED", &text).with(WWW_AUTHENTICATE, how)
+        }
+        StatusCode::FORBIDDEN => refuse(status, "DENIED", &text),
+        _ => refuse(status, "UNAVAILABLE", &text),
     }
 }
 
