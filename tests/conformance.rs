@@ -1,4 +1,4 @@
-//! The standard's own tests, for all but deleting, which is not built yet.
+//! The standard's own tests.
 //!
 //! They are a program from <https://github.com/opencontainers/distribution-spec/tree/main/conformance>.
 //! Build it with `go build -o conformance .` there, and run
@@ -12,7 +12,7 @@ use common::*;
 
 #[test]
 #[ignore = "needs the standard's tests"]
-fn pushing_and_pulling_follow_the_standard() {
+fn all_follows_the_standard() {
     let program = std::env::var("CONFORMANCE").expect("CONFORMANCE names the program");
     let shed = Shed::new(", password: secret", |_| {});
     let mut command = Command::new(program);
@@ -25,10 +25,6 @@ fn pushing_and_pulling_follow_the_standard() {
         ("PASSWORD", "secret"),
         ("VERSION", "1.1"),
         ("RESULTS_DIR", &*shed.path("results").to_string_lossy()),
-        // Not built yet.
-        ("API_BLOBS_DELETE", "false"),
-        ("API_MANIFESTS_DELETE", "false"),
-        ("API_TAGS_DELETE", "false"),
         // What the standard leaves open: goodshed does all but take a file over from a repository that
         // the client does not name.
         ("API_BLOBS_MOUNT_ANONYMOUS", "false"),
@@ -76,6 +72,12 @@ fn pushing_and_pulling_follow_the_standard() {
         "Manifest get by tag",
         "Manifest head by digest",
         "Manifest head by tag",
+        "Tag delete",
+        "Tag delete atomic",
+        "Blob delete",
+        "Blob delete atomic",
+        "Manifest delete",
+        "Manifest delete atomic",
         "Referrers",
         "Digest Algorithm sha512",
     ] {

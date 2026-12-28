@@ -19,8 +19,9 @@ use telegraph::server::{answer, operate, same_token, serve};
 use telegraph::trace::{Context, Kind as SpanKind, Tracer};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
+use crate::clean::{Cleaned, Deleted};
 use crate::config::Config;
 use crate::image::Image;
 use crate::metrics::Metrics;
@@ -48,6 +49,7 @@ const OCI_TAG: HeaderName = HeaderName::from_static("oci-tag");
 
 pub struct Server {
     listener: TcpListener,
+    keep_unused: Duration,
     shared: Arc<Shared>,
 }
 
@@ -79,8 +81,9 @@ enum Target {
 impl Target {
     fn methods(&self) -> &'static str {
         match self {
-            Self::Api | Self::File(_) | Self::Tags | Self::Referrers(_) => "GET, HEAD",
-            Self::Image(_) => "GET, HEAD, PUT",
+            Self::Api | Self::Tags | Self::Referrers(_) => "GET, HEAD",
+            Self::File(_) => "GET, HEAD, DELETE",
+            Self::Image(_) => "GET, HEAD, PUT, DELETE",
             Self::Uploads => "POST",
             Self::Upload(_) => "GET, PATCH, PUT, DELETE",
         }
@@ -142,7 +145,11 @@ impl Server {
             metrics: Metrics::default(),
             tracer,
         });
-        Ok(Self { listener, shared })
+        Ok(Self {
+            listener,
+            keep_unused: config.keep_unused,
+            shared,
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
@@ -152,12 +159,50 @@ impl Server {
     /// Accepts connections until `stop` completes, then returns once the requests already in progress
     /// have been answered.
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
-        let shared = self.shared;
-        serve(self.listener, MAX_CONNECTIONS, stop, move |request| {
+        let shared = self.shared.clone();
+        let serve = serve(self.listener, MAX_CONNECTIONS, stop, move |request| {
             let shared = shared.clone();
             async move { respond(&shared, request).await }
-        })
-        .await;
+        });
+        tokio::select! {
+            () = serve => {}
+            () = keep_clean(self.shared, self.keep_unused) => {}
+        }
+    }
+}
+
+/// Cleans up every hour, or more often if things are kept for less than a day. Never returns.
+async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
+    let every = (keep / 24).clamp(Duration::from_secs(1), Duration::from_secs(60 * 60));
+    loop {
+        let shared = shared.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let tenants = shared.store.all_tenants().unwrap_or_else(|problem| {
+                eprintln!("error: cannot clean up: {problem}");
+                Vec::new()
+            });
+            for tenant in tenants {
+                match shared.store.clean(&tenant, keep) {
+                    Ok(cleaned) if cleaned == Cleaned::default() => {}
+                    Ok(cleaned) => {
+                        let Cleaned {
+                            files,
+                            bytes,
+                            uploads,
+                        } = cleaned;
+                        shared.metrics.cleaned(&tenant, bytes);
+                        eprintln!(
+                            "cleaned up {tenant}: {files} unused files with {bytes} bytes, and \
+                             {uploads} unfinished uploads"
+                        );
+                    }
+                    Err(problem) => eprintln!("error: cannot clean up {tenant}: {problem}"),
+                }
+            }
+        });
+        // If it panicked, that is in the log, and it tries again.
+        let _ = work.await;
+        sleep(every).await;
     }
 }
 
@@ -235,8 +280,10 @@ fn handle(
         (Target::Api, _) => unreachable!("answered above"),
         (Target::Tags, _) => asked.tags(),
         (Target::Referrers(subject), _) => asked.referrers(&subject),
+        (Target::File(digest), &Method::DELETE) => asked.delete_file(&digest),
         (Target::File(digest), _) => asked.file(&digest),
         (Target::Image(reference), &Method::PUT) => asked.push_image(&reference, body),
+        (Target::Image(reference), &Method::DELETE) => asked.delete_image(&reference),
         (Target::Image(reference), _) => asked.image(&reference),
         (Target::Uploads, _) => asked.begin(body),
         (Target::Upload(id), &Method::GET) => asked.progress(&id),
@@ -315,7 +362,13 @@ impl Asked<'_> {
     }
 
     fn file(&self, digest: &Digest) -> Result<Answer, Refusal> {
-        let found = self.shared.store.file(&self.repository, digest);
+        let store = &self.shared.store;
+        // Before a push, clients ask which files they can leave out.
+        let found = if self.head.method == Method::HEAD {
+            store.ask(&self.repository, digest)
+        } else {
+            store.file(&self.repository, digest)
+        };
         let found = found.map_err(failed)?;
         let found = found.ok_or_else(|| unknown("BLOB_UNKNOWN", "file"))?;
         self.send(found, "application/octet-stream")
@@ -513,6 +566,40 @@ impl Asked<'_> {
             answer = with(answer, &OCI_TAG, &more.join(", "));
         }
         Ok(answer)
+    }
+
+    fn delete_file(&self, digest: &Digest) -> Result<Answer, Refusal> {
+        let deleted = self.shared.store.delete_file(&self.repository, digest);
+        self.deleted(&deleted.map_err(failed)?, "BLOB_UNKNOWN", "file")?;
+        eprintln!("deleted the file {digest} from {}", self.repository);
+        Ok(empty(StatusCode::ACCEPTED))
+    }
+
+    fn delete_image(&self, reference: &Reference) -> Result<Answer, Refusal> {
+        let deleted = self.shared.store.delete_image(&self.repository, reference);
+        self.deleted(&deleted.map_err(failed)?, "MANIFEST_UNKNOWN", "image")?;
+        match reference {
+            Reference::Tag(tag) => {
+                eprintln!("deleted the tag {}:{}", self.repository, tag.as_str())
+            }
+            Reference::Digest(digest) => {
+                self.shared.metrics.deleted(self.repository.tenant());
+                eprintln!("deleted {}@{digest}", self.repository);
+            }
+        }
+        Ok(empty(StatusCode::ACCEPTED))
+    }
+
+    fn deleted(&self, deleted: &Deleted, code: &'static str, what: &str) -> Result<(), Refusal> {
+        match deleted {
+            Deleted::Done => Ok(()),
+            Deleted::Unknown => Err(unknown(code, what)),
+            Deleted::Used => {
+                let text = format!("an image needs this {what}; delete that image first");
+                let refusal = refuse(StatusCode::METHOD_NOT_ALLOWED, "DENIED", &text);
+                Err(refusal.with(ALLOW, "GET, HEAD".into()))
+            }
+        }
     }
 
     /// Says that a file or an image is there, and where.

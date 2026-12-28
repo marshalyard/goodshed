@@ -53,7 +53,10 @@ fn run(path: &str) -> Result<(), String> {
     let config = load(path)?;
     let store = Store::open(&config.storage)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    runtime.block_on(serve(config, store))
+    let result = runtime.block_on(serve(config, store));
+    // Without waiting for a cleaning, or for uploads that were cut off. Both can end at any point.
+    runtime.shutdown_background();
+    result
 }
 
 async fn serve(config: Config, store: Store) -> Result<(), String> {

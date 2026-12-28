@@ -12,10 +12,6 @@ use common::*;
 
 const UPLOADS: &str = "/v2/shop/resize/blobs/uploads/";
 
-fn sha256(content: &[u8]) -> String {
-    Digest::of(Algorithm::Sha256, content).to_string()
-}
-
 /// Begins an upload and gives its address.
 fn begin(shed: &Shed, uploads: &str) -> String {
     let got = shed.push("POST", uploads, "", b"");
@@ -23,50 +19,6 @@ fn begin(shed: &Shed, uploads: &str) -> String {
     let location = got.header("location").unwrap().to_string();
     assert!(location.starts_with(uploads), "{location}");
     location
-}
-
-/// Uploads a file at once.
-fn upload(shed: &Shed, name: &str, content: &[u8]) -> Reply {
-    let path = format!("/v2/{name}/blobs/uploads/?digest={}", sha256(content));
-    shed.push("POST", &path, "", content)
-}
-
-fn put(shed: &Shed, path: &str, image: &Value) -> Reply {
-    shed.push("PUT", path, "", image.to_string().as_bytes())
-}
-
-/// Pushes a function to `name`.
-fn push(shed: &Shed, name: &str, content: &[u8], tag: &str) -> Reply {
-    for file in [content, CONFIG] {
-        assert_eq!(upload(shed, name, file).status, 201);
-    }
-    put(
-        shed,
-        &format!("/v2/{name}/manifests/{tag}"),
-        &function(content),
-    )
-}
-
-fn says(got: &Reply, status: u16, code: &str) {
-    let text = got.text();
-    assert!(
-        got.status == status && text.contains(&format!("\"{code}\"")),
-        "{} {text}, not {status} {code}",
-        got.status
-    );
-}
-
-fn unfinished(shed: &Shed, tenant: &str) -> usize {
-    let folder = shed.path(&format!("data/tenants/{tenant}/uploads"));
-    std::fs::read_dir(folder).map_or(0, Iterator::count)
-}
-
-/// Kills goodshed as a power cut would, or as nearly as a test can, and starts it again.
-fn kill(mut shed: Shed) -> Shed {
-    shed.child.kill().unwrap();
-    shed.child.wait().unwrap();
-    let folder = std::mem::replace(&mut shed.folder, tempfile::tempdir().unwrap());
-    Shed::start(folder, "")
 }
 
 #[test]

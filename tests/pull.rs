@@ -331,7 +331,12 @@ fn addresses_that_name_nothing_are_refused() {
     let upload = format!("/v2/shop/resize/blobs/uploads/{}", "0".repeat(32));
     for (method, path, allow) in [
         ("POST", "/v2/", "GET, HEAD"),
-        ("DELETE", "/v2/shop/resize/manifests/v1", "GET, HEAD, PUT"),
+        (
+            "POST",
+            "/v2/shop/resize/manifests/v1",
+            "GET, HEAD, PUT, DELETE",
+        ),
+        ("DELETE", "/v2/shop/resize/tags/list", "GET, HEAD"),
         ("PUT", "/v2/shop/resize/tags/list", "GET, HEAD"),
         ("GET", "/v2/shop/resize/blobs/uploads/", "POST"),
         ("GET", "/v2/shop/resize/blobs/uploads", "POST"),

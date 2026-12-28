@@ -17,6 +17,8 @@ struct Counts {
     sent: BTreeMap<String, u64>,
     pushes: BTreeMap<String, u64>,
     received: BTreeMap<String, u64>,
+    deletes: BTreeMap<String, u64>,
+    cleaned: BTreeMap<String, u64>,
 }
 
 impl Metrics {
@@ -40,6 +42,15 @@ impl Metrics {
 
     pub fn received(&self, tenant: &str, bytes: u64) {
         *self.counts().received.entry(tenant.into()).or_default() += bytes;
+    }
+
+    /// An image of `tenant` was deleted.
+    pub fn deleted(&self, tenant: &str) {
+        *self.counts().deletes.entry(tenant.into()).or_default() += 1;
+    }
+
+    pub fn cleaned(&self, tenant: &str, bytes: u64) {
+        *self.counts().cleaned.entry(tenant.into()).or_default() += bytes;
     }
 
     fn counts(&self) -> MutexGuard<'_, Counts> {
@@ -67,6 +78,12 @@ impl Metrics {
                 "received_bytes",
                 "Bytes of files and images received, by tenant.",
                 &counts.received,
+            ),
+            ("deletes", "Images deleted, by tenant.", &counts.deletes),
+            (
+                "cleaned_bytes",
+                "Bytes of unused files deleted, by tenant.",
+                &counts.cleaned,
             ),
         ];
         for (name, help, values) in tenants {

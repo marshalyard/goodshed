@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -25,7 +25,7 @@ use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
 use crate::upload::{Trouble, Upload, Uploads};
 
 /// The version of the tables below.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const TABLES: &str = "
     -- Every file once, however many repositories have it.
     CREATE TABLE files (
@@ -45,7 +45,7 @@ const TABLES: &str = "
         media_type TEXT NOT NULL,
         PRIMARY KEY (repository, digest)
     ) STRICT, WITHOUT ROWID;
-    -- What an image cannot be used without. Deleting has to know, and will be added later.
+    -- What an image cannot be used without. It is not deleted.
     CREATE TABLE uses (
         repository TEXT NOT NULL,
         image TEXT NOT NULL,
@@ -71,6 +71,17 @@ const TABLES: &str = "
         FOREIGN KEY (repository, digest) REFERENCES images
     ) STRICT, WITHOUT ROWID;
 ";
+/// Added for deleting.
+const TABLES_2: &str = "
+    -- When a file was last uploaded or asked for, or lost an image that used it, in seconds.
+    ALTER TABLE files ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+    UPDATE files SET seen = unixepoch();
+    CREATE INDEX held_by_file ON held (digest);
+    CREATE INDEX images_by_file ON images (digest);
+    CREATE INDEX uses_by_file ON uses (digest);
+    CREATE INDEX referrers_by_image ON referrers (repository, digest);
+    CREATE INDEX tags_by_image ON tags (repository, digest);
+";
 /// Databases kept open. Each takes a few file descriptors.
 const OPEN: usize = 64;
 
@@ -79,7 +90,7 @@ type Database = Arc<Mutex<Connection>>;
 pub struct Store {
     tenants: PathBuf,
     open: Mutex<HashMap<String, Database>>,
-    uploads: Uploads,
+    pub(crate) uploads: Uploads,
     /// Held for as long as this is there.
     _lock: File,
 }
@@ -117,10 +128,12 @@ impl Store {
 
     /// One of the files that a repository has. Images are not among them.
     pub fn file(&self, repository: &Repository, digest: &Digest) -> Result<Option<Found>, String> {
-        let Some(db) = self.tenant(repository, false)? else {
+        let Some(db) = self.tenant(repository.tenant(), false)? else {
             return Ok(None);
         };
-        let size = lock(&db)
+        // Kept until the file is open, so that it is not deleted before.
+        let db = lock(&db);
+        let size = db
             .prepare_cached(
                 "SELECT size FROM held JOIN files USING (digest) WHERE repository = ? AND digest = ?",
             )
@@ -133,13 +146,27 @@ impl Store {
             .transpose()
     }
 
+    /// Whether a repository has a file. If it does, the file stays for a while, even if nothing uses it:
+    /// whoever asks may be about to push an image that does.
+    pub fn ask(&self, repository: &Repository, digest: &Digest) -> Result<Option<Found>, String> {
+        let Some(db) = self.tenant(repository.tenant(), false)? else {
+            return Ok(None);
+        };
+        // Before looking. If a cleaning comes in between, the file is gone, and the answer says so.
+        if let Err(problem) = see(&lock(&db), digest) {
+            // Such as a full disk, which is no reason to refuse to read.
+            eprintln!("warning: {digest} may be cleaned up too early: {problem}");
+        }
+        self.file(repository, digest)
+    }
+
     /// An image and its media type.
     pub fn image(
         &self,
         repository: &Repository,
         reference: &Reference,
     ) -> Result<Option<(Found, String)>, String> {
-        let Some(db) = self.tenant(repository, false)? else {
+        let Some(db) = self.tenant(repository.tenant(), false)? else {
             return Ok(None);
         };
         let (which, value) = match reference {
@@ -153,7 +180,8 @@ impl Store {
             "SELECT digest, size, media_type FROM images JOIN files USING (digest) \
              WHERE repository = ?1 AND {which}"
         );
-        let row = lock(&db)
+        let db = lock(&db);
+        let row = db
             .prepare_cached(&query)
             .and_then(|mut one| {
                 one.query_row(params![repository.name(), value], |row| {
@@ -177,7 +205,7 @@ impl Store {
         count: usize,
         last: &str,
     ) -> Result<Option<Vec<String>>, String> {
-        let Some(db) = self.tenant(repository, false)? else {
+        let Some(db) = self.tenant(repository.tenant(), false)? else {
             return Ok(None);
         };
         let db = lock(&db);
@@ -252,9 +280,12 @@ impl Store {
             return Ok(false);
         }
         let size = upload.size();
-        self.place(to, upload, digest)?;
-        let db = self.tenant(to, true)?.expect("made if there is none");
+        // This can take long, so it comes before the lock.
+        upload.save().map_err(wrong)?;
+        let db = self.tenant(to.tenant(), true)?;
+        let db = db.expect("made if there is none");
         let mut db = lock(&db);
+        self.place(to, upload, digest)?;
         let change = db.transaction().map_err(text)?;
         list(&change, digest, size)
             .and_then(|()| hold(&change, to, digest))
@@ -266,10 +297,12 @@ impl Store {
     /// Lets a repository have a file that another one of the same tenant has. `false` if that one does
     /// not have it, or belongs to another tenant.
     pub fn mount(&self, to: &Repository, from: &Repository, file: &Digest) -> Result<bool, String> {
-        if to.tenant() != from.tenant() || self.file(from, file)?.is_none() {
+        if to.tenant() != from.tenant() || self.ask(from, file)?.is_none() {
             return Ok(false);
         }
-        let db = self.tenant(to, true)?.expect("made if there is none");
+        let db = self
+            .tenant(to.tenant(), true)?
+            .expect("made if there is none");
         let held = hold(&lock(&db), to, file);
         held.map(|()| true).map_err(text)
     }
@@ -284,7 +317,9 @@ impl Store {
         content: &[u8],
         tags: &[Tag],
     ) -> Result<Vec<Digest>, String> {
-        let db = self.tenant(to, true)?.expect("made if there is none");
+        let db = self
+            .tenant(to.tenant(), true)?
+            .expect("made if there is none");
         // Kept until the end, so that nothing which was found is gone by then.
         let mut db = lock(&db);
         let change = db.transaction_with_behavior(TransactionBehavior::Immediate);
@@ -294,7 +329,7 @@ impl Store {
             return Ok(missing);
         }
         let (_, mut upload) = self.begin(to, digest.algorithm())?;
-        let written = upload.add(content);
+        let written = upload.add(content).and_then(|()| upload.save());
         written.map_err(|problem| format!("{digest}: {problem}"))?;
         self.place(to, upload, digest)?;
         add(&change, to, digest, image, content.len(), tags)
@@ -314,7 +349,7 @@ impl Store {
         last: &str,
         most: usize,
     ) -> Result<(Vec<String>, Option<String>), String> {
-        let Some(db) = self.tenant(repository, false)? else {
+        let Some(db) = self.tenant(repository.tenant(), false)? else {
             return Ok((Vec::new(), None));
         };
         let db = lock(&db);
@@ -337,6 +372,8 @@ impl Store {
         Ok((found, None))
     }
 
+    /// Gives a file its place. The database has to be locked until the file is listed there, as a cleaning
+    /// deletes files that are not.
     fn place(&self, to: &Repository, upload: Upload, digest: &Digest) -> Result<(), String> {
         let path = self.path(to, digest);
         make_folder(path.parent().expect("a file is in a folder"))
@@ -368,9 +405,8 @@ impl Store {
             .join(hex)
     }
 
-    /// The database of the repository's tenant. `None` if there is none and it is not to be made.
-    fn tenant(&self, repository: &Repository, make: bool) -> Result<Option<Database>, String> {
-        let tenant = repository.tenant();
+    /// The database of a tenant. `None` if there is none and it is not to be made.
+    pub(crate) fn tenant(&self, tenant: &str, make: bool) -> Result<Option<Database>, String> {
         let folder = self.tenants.join(tenant);
         let path = folder.join("goodshed.db");
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -412,16 +448,30 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     }
     if version < 1 {
         start.execute_batch(TABLES)?;
-        start.pragma_update(None, "user_version", VERSION)?;
     }
+    if version < 2 {
+        start.execute_batch(TABLES_2)?;
+    }
+    start.pragma_update(None, "user_version", VERSION)?;
     start.commit()?;
     Ok(db)
 }
 
 fn list(db: &Connection, digest: &Digest, size: u64) -> rusqlite::Result<()> {
-    let file = "INSERT OR IGNORE INTO files VALUES (?, ?)";
-    db.execute(file, params![digest.to_string(), size])
+    let file = "INSERT INTO files VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen";
+    db.execute(file, params![digest.to_string(), size, now()])
         .map(|_| ())
+}
+
+fn see(db: &Connection, file: &Digest) -> rusqlite::Result<()> {
+    let seen = "UPDATE files SET seen = ? WHERE digest = ?";
+    db.execute(seen, params![now(), file.to_string()])
+        .map(|_| ())
+}
+
+pub(crate) fn now() -> i64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn hold(db: &Connection, repository: &Repository, file: &Digest) -> rusqlite::Result<()> {
@@ -496,11 +546,11 @@ fn make_folder(path: &Path) -> io::Result<()> {
     }
 }
 
-fn lock(db: &Database) -> MutexGuard<'_, Connection> {
+pub(crate) fn lock(db: &Database) -> MutexGuard<'_, Connection> {
     // A panic rolls back what it was in.
     db.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn text(problem: rusqlite::Error) -> String {
+pub(crate) fn text(problem: rusqlite::Error) -> String {
     format!("the database: {problem}")
 }

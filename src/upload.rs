@@ -8,6 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use crate::name::{Algorithm, Digest, Hash};
 
@@ -74,6 +75,25 @@ impl Uploads {
         })
     }
 
+    /// Deletes an upload if nothing was added to it since `time`. Says whether it did.
+    pub fn discard_older(&self, path: &Path, time: SystemTime) -> io::Result<bool> {
+        // Until the end, so that nobody goes on with it now.
+        let mut all = self.lock();
+        if matches!(all.get(path), Some(None)) {
+            return Ok(false);
+        }
+        let there = match fs::metadata(path) {
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(false),
+            there => there?,
+        };
+        if there.modified()? > time {
+            return Ok(false);
+        }
+        fs::remove_file(path)?;
+        all.remove(path);
+        Ok(true)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Option<Known>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -99,9 +119,13 @@ impl Upload {
         Ok(self.hash.digest())
     }
 
-    /// Gives the file its place. Once this returns, it is there even after a power cut.
+    /// Makes sure that what was added is there after a power cut.
+    pub fn save(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    /// Gives a saved file its place, for good.
     pub fn place(mut self, at: &Path) -> io::Result<()> {
-        self.file.sync_all()?;
         fs::rename(&self.path, at)?;
         self.gone = true;
         File::open(at.parent().expect("a file is in a folder"))?.sync_all()

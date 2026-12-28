@@ -7,9 +7,10 @@ digest. It follows the
 [OCI distribution specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md), which
 `docker push` uses.
 
-> **Status: early.** `docker push` and `docker pull` work, with one password for everyone. Nothing can be
-> deleted yet, there are no limits on space, and roundhouse does not fetch functions from it yet. So use it only
-> on your own machine. The [design](https://marshalyard.github.io/docs/design/goodshed.html) says what comes next.
+> **Status: early.** `docker push` and `docker pull` work, images can be deleted, and unused files are cleaned
+> up. But one password is for everyone, there are no limits on space, and roundhouse does not fetch functions from
+> it yet. So use it only on your own machine. The [design](https://marshalyard.github.io/docs/design/goodshed.html)
+> says what comes next.
 
 ## Run it
 
@@ -52,6 +53,8 @@ docker pull localhost:8070/shop/alpine:v1
 | `GET /v2/<name>/referrers/<digest>` | the images about this one, such as signatures; `artifactType` chooses a kind |
 | `POST /v2/<name>/blobs/uploads/` | the address of a new upload, which takes `PATCH`, `PUT`, `GET` and `DELETE` |
 | `PUT /v2/<name>/manifests/<tag or digest>` | stores an image |
+| `DELETE /v2/<name>/manifests/<tag or digest>` | deletes only the tag, or the image with all its tags |
+| `DELETE /v2/<name>/blobs/<digest>` | takes a file from the repository, unless an image there needs it |
 
 `HEAD` works for images and files too. Other methods get `405`, and other addresses `404`, in the
 [words of the standard](https://github.com/opencontainers/distribution-spec/blob/main/spec.md#error-codes).
@@ -64,6 +67,24 @@ docker pull localhost:8070/shop/alpine:v1
 
 A name is `shop/resize`: the tenant, and what it is called there. `resize` alone belongs to the tenant `default`.
 Names with more parts are refused.
+
+## Deleting
+
+Docker has no command for this, so send the request yourself:
+
+```sh
+curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/v1            # only the tag
+curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # the image and its tags
+```
+
+- **An image without a tag stays,** because a function may still run it by its digest.
+- **An image or a file that another image needs** is refused with `405`. Delete that image first.
+- **The space comes back later.** A file is deleted when no image of the tenant has used it for 24 hours, and nobody
+  uploaded it or asked whether it is there. `storage.keep_unused` changes that time. It is there for pushes, which
+  send the files before the image that uses them.
+- **goodshed does not know what is deployed.** Look before you delete what a function may still run.
+- An image type that names its files in fields other than `config`, `layers`, `blobs` and `manifests` can be stored, but
+  goodshed does not know that it uses them, and cleans them up.
 
 ## Operating it
 
@@ -81,14 +102,14 @@ Names with more parts are refused.
 | `goodshed_sent_bytes_total` | bytes sent, by `tenant` |
 | `goodshed_pushes_total` | images stored, by `tenant` |
 | `goodshed_received_bytes_total` | bytes received, by `tenant` |
+| `goodshed_deletes_total` | images deleted, by `tenant` |
+| `goodshed_cleaned_bytes_total` | bytes of unused files deleted, by `tenant` |
 | `goodshed_spans_total` | spans that were sent or dropped, if tracing is on |
 
-- Every push is written to the log.
+- Every push and deletion is written to the log, and so is what is cleaned up. That happens once an hour, while goodshed
+  runs.
 - At most 128 connections are served at once. A client that sends nothing, or takes nothing of what is sent, for
   30 seconds is disconnected.
-
-**Known limit:** uploads that nobody goes on with stay in `uploads/` in the folder of their tenant. They can be
-deleted while goodshed is stopped.
 
 ## Tests
 
@@ -102,9 +123,8 @@ every change.
 
 ## Next
 
-1. Delete, and clean up files that nothing uses.
-2. Tenants, with stationmaster's policies and limits.
-3. roundhouse fetches functions from here.
+1. Tenants, with stationmaster's policies and limits.
+2. roundhouse fetches functions from here.
 
 ## License
 

@@ -2,9 +2,10 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
-use telegraph::config::{address, parse, Check, TracingFile};
+use telegraph::config::{address, duration, parse, Check, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,8 @@ pub struct Config {
     /// everyone on it may.
     pub password: Option<String>,
     pub storage: PathBuf,
+    /// How long a file stays that no image uses, and an upload that nobody goes on with.
+    pub keep_unused: Duration,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
 }
@@ -42,6 +45,7 @@ struct ServerFile {
 #[serde(deny_unknown_fields)]
 struct StorageFile {
     path: Option<String>,
+    keep_unused: Option<String>,
 }
 
 /// Reads a config file's `text`. `env` looks up environment variables.
@@ -62,11 +66,18 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let storage = check.value("storage.path", file.storage.path, storage, |text| {
         Ok(PathBuf::from(text))
     });
+    let keep_unused = check.value(
+        "storage.keep_unused",
+        file.storage.keep_unused,
+        Duration::from_secs(24 * 60 * 60),
+        duration,
+    );
     let tracing = check.tracing(file.tracing);
     check.finish(Config {
         listen,
         password,
         storage,
+        keep_unused,
         tracing,
     })
 }

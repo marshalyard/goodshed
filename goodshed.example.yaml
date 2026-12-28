@@ -5,6 +5,7 @@ server:
   # password: "${GOODSHED_PASSWORD}"  # whoever has it may do everything; the user name does not matter
 storage:
   path: ./target/storage        # default /var/lib/goodshed
+  keep_unused: 24h              # how long files stay that no image uses, and uploads that broke off
 # Off unless set. A span for each request goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces

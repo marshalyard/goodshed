@@ -96,13 +96,14 @@ impl Shed {
     pub fn new(server: &str, fill: impl FnOnce(&Store)) -> Self {
         let folder = tempfile::tempdir().unwrap();
         fill(&Store::open(&folder.path().join("data")).unwrap());
-        Self::start(folder, server)
+        Self::start(folder, server, "")
     }
 
-    pub fn start(folder: TempDir, server: &str) -> Self {
+    /// `storage` is more for that section of the config.
+    pub fn start(folder: TempDir, server: &str, storage: &str) -> Self {
         let path = |name: &str| folder.path().join(name);
         let config = format!(
-            "server: {{ listen: '127.0.0.1:0' {server} }}\nstorage: {{ path: '{}' }}\n",
+            "server: {{ listen: '127.0.0.1:0' {server} }}\nstorage: {{ path: '{}' {storage} }}\n",
             path("data").display()
         );
         std::fs::write(path("config.yaml"), config).unwrap();
@@ -198,4 +199,52 @@ impl Drop for Shed {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+pub fn sha256(content: &[u8]) -> String {
+    Digest::of(Algorithm::Sha256, content).to_string()
+}
+
+/// Uploads a file at once.
+pub fn upload(shed: &Shed, name: &str, content: &[u8]) -> Reply {
+    let path = format!("/v2/{name}/blobs/uploads/?digest={}", sha256(content));
+    shed.push("POST", &path, "", content)
+}
+
+pub fn put(shed: &Shed, path: &str, image: &serde_json::Value) -> Reply {
+    shed.push("PUT", path, "", image.to_string().as_bytes())
+}
+
+/// Pushes a function to `name`.
+pub fn push(shed: &Shed, name: &str, content: &[u8], tag: &str) -> Reply {
+    for file in [content, CONFIG] {
+        assert_eq!(upload(shed, name, file).status, 201);
+    }
+    put(
+        shed,
+        &format!("/v2/{name}/manifests/{tag}"),
+        &function(content),
+    )
+}
+
+pub fn says(got: &Reply, status: u16, code: &str) {
+    let text = got.text();
+    assert!(
+        got.status == status && text.contains(&format!("\"{code}\"")),
+        "{} {text}, not {status} {code}",
+        got.status
+    );
+}
+
+pub fn unfinished(shed: &Shed, tenant: &str) -> usize {
+    let folder = shed.path(&format!("data/tenants/{tenant}/uploads"));
+    std::fs::read_dir(folder).map_or(0, Iterator::count)
+}
+
+/// Kills goodshed as a power cut would, or as nearly as a test can, and starts it again.
+pub fn kill(mut shed: Shed) -> Shed {
+    shed.child.kill().unwrap();
+    shed.child.wait().unwrap();
+    let folder = std::mem::replace(&mut shed.folder, tempfile::tempdir().unwrap());
+    Shed::start(folder, "", "")
 }

@@ -13,6 +13,12 @@ fn the_example_is_a_good_config() {
     let config = load(text, &|_| None).unwrap();
     assert_eq!(config.listen.to_string(), "127.0.0.1:8070");
     assert!(config.password.is_none() && config.tracing.is_none());
+    let nothing = "server: { listen: '127.0.0.1:1' }";
+    let default = load(nothing, &|_| None).unwrap().keep_unused;
+    assert_eq!(
+        (config.keep_unused, default.as_secs()),
+        (default, 24 * 60 * 60)
+    );
     // Also with everything that is commented out.
     let all: String = text
         .lines()
