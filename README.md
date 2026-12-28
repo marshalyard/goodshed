@@ -132,14 +132,16 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 | `limits.tenant` | 5 GiB for all that one tenant keeps, with unfinished uploads | `403` |
 | `limits.file` | 2 GiB for one file | `413` |
 | `limits.uploads` | 16 requests of one tenant that send something at once | `429`, and to try again after a second |
+| `limits.keep_free` | 1 GiB of the disk stays free, for all tenants together | `503` |
 
 - **A file counts once** for a tenant, however many images and repositories use it, and in whole blocks of 4 KiB.
 - **Space is counted while bytes arrive.** An upload that goes over a limit is over, and its space is free at once.
 - **What you delete makes space later,** after `storage.keep_unused`, as [described above](#deleting). A tenant that has no
   space left can still pull and delete.
 - **A lower limit deletes nothing.** The tenant cannot push until it has less.
-- **When the disk is full,** pushes get `503`. All tenants together may have more than the disk holds, so watch how
-  much is free.
+- **Pushes stop while some of the disk is still free,** and get `503`, as a full disk would also stop the deleting that
+  makes space. Pulling, deleting and cleaning go on. An upload that was stopped can go on later.
+- All tenants together may be allowed more than the disk holds, so watch `goodshed_free_bytes`.
 
 ## Operating it
 
@@ -161,6 +163,7 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 | `goodshed_deletes_total` | images deleted, by `tenant` |
 | `goodshed_cleaned_bytes_total` | bytes of unused files deleted, by `tenant` |
 | `goodshed_used_bytes` | space that counts for the limit, by `tenant` |
+| `goodshed_free_bytes` | bytes that are free on the disk |
 | `goodshed_access_checks_total` | requests that were checked, by `result`: `allowed`, `denied`, or `unknown` callers |
 | `goodshed_stationmaster_connected` | whether stationmaster can be reached: 1 or 0 |
 | `goodshed_policies_age_seconds` | for how long the copy of the policies may have been out of date |
@@ -184,8 +187,7 @@ every change.
 
 ## Next
 
-1. Pushes stop before the disk is full.
-2. roundhouse fetches functions from here.
+1. roundhouse fetches functions from here.
 
 ## License
 

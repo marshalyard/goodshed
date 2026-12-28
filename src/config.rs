@@ -63,6 +63,7 @@ struct LimitsFile {
     tenant: Option<String>,
     file: Option<String>,
     uploads: Option<usize>,
+    keep_free: Option<String>,
 }
 
 /// Reads a config file's `text`. `env` looks up environment variables.
@@ -100,6 +101,12 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         tenant: check.value("limits.tenant", file.limits.tenant, default.tenant, size),
         file: check.value("limits.file", file.limits.file, default.file, size),
         uploads: file.limits.uploads.unwrap_or(default.uploads),
+        keep_free: check.value(
+            "limits.keep_free",
+            file.limits.keep_free,
+            default.keep_free,
+            size,
+        ),
     };
     if limits.uploads == 0 {
         check.fail("limits.uploads", "must be at least 1");

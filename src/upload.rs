@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use crate::name::{Algorithm, Digest, Hash};
-use crate::space::{NoSpace, Share, Space};
+use crate::space::{free, Limits, NoSpace, Share, Space};
 
 /// The hash of what is there of an upload so far, and how much that is. It saves reading the file again.
 type Known = (Hash, u64);
@@ -42,7 +42,7 @@ pub enum Trouble {
     TooLarge(u64),
     /// The tenant has no space left.
     NoSpace(NoSpace),
-    /// Nobody has, as the disk is full.
+    /// Nobody has, as the disk is full, or nearly.
     DiskFull(String),
     Failed(String),
 }
@@ -91,6 +91,8 @@ impl Uploads {
         space: &Arc<Space>,
     ) -> Result<Upload, Trouble> {
         let share = Share::new(space.clone())?;
+        let folder = path.parent().expect("a file is in a folder");
+        leaves_enough(folder, 0, space.limits())?;
         self.open(path, Some(algorithm), |_| Ok(share))
     }
 
@@ -182,11 +184,14 @@ impl Upload {
     /// Whether so many bytes more are allowed.
     pub fn fits(&self, more: u64) -> Result<(), Trouble> {
         let size = self.larger(more)?;
-        Ok(self.share.fits(size)?)
+        self.share.fits(size)?;
+        leaves_enough(&self.path, more, self.share.limits())
     }
 
     pub fn add(&mut self, bytes: &[u8]) -> Result<(), Trouble> {
         let size = self.larger(bytes.len() as u64)?;
+        // Each time, as others write to the disk too.
+        leaves_enough(&self.path, bytes.len() as u64, self.share.limits())?;
         self.share.grow(size)?;
         if let Err(problem) = self.file.write_all(bytes) {
             // Some of it may be there, and would count for nobody.
@@ -250,6 +255,18 @@ impl Drop for Upload {
             all.insert(self.path.clone(), Some(known));
         }
     }
+}
+
+/// Whether the disk with `path` has enough space left after `more` bytes. A full one would also stop
+/// the deleting that makes space.
+fn leaves_enough(path: &Path, more: u64, limits: &Limits) -> Result<(), Trouble> {
+    let free = free(path).map_err(|problem| Trouble::with(path.display(), &problem))?;
+    let keep = limits.keep_free;
+    if free.saturating_sub(more) >= keep {
+        return Ok(());
+    }
+    let text = format!("{free} bytes are free, {more} more are needed, and {keep} are kept free");
+    Err(Trouble::DiskFull(text))
 }
 
 fn hash_of(path: &Path, algorithm: Algorithm) -> io::Result<Hash> {

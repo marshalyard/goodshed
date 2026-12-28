@@ -3,6 +3,8 @@
 //! What a tenant has is added up once, and then counted along: also what is still arriving, as many
 //! uploads at once could pass the limit together otherwise.
 
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Files take whole blocks on a disk. Counted like this, many empty ones are not free.
@@ -18,6 +20,8 @@ pub struct Limits {
     pub file: u64,
     /// Requests of one tenant that send something at the same time.
     pub uploads: usize,
+    /// Bytes of the disk that pushes leave free, for all tenants together.
+    pub keep_free: u64,
 }
 
 impl Default for Limits {
@@ -26,8 +30,15 @@ impl Default for Limits {
             tenant: 5 << 30,
             file: 2 << 30,
             uploads: 16,
+            keep_free: 1 << 30,
         }
     }
+}
+
+/// Bytes that can still be written to the disk with `path`.
+pub fn free(path: &Path) -> io::Result<u64> {
+    let disk = rustix::fs::statvfs(path)?;
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
 }
 
 /// What a file with `size` bytes counts for.

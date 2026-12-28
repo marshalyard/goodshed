@@ -10,6 +10,7 @@ limits:
   tenant: 5GiB                  # all that one tenant keeps, with unfinished uploads; more gets 403
   file: 2GiB                    # one file; a larger one gets 413
   uploads: 16                   # requests of one tenant that send something at once; more get 429
+  keep_free: 1GiB               # of the disk, for all tenants together; pushes that need it get 503
 # Off unless set. Then stationmaster's policies decide who may do what, and there can be no password.
 # stationmaster:
 #   url: http://localhost:8060

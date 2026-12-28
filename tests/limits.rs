@@ -321,3 +321,86 @@ fn a_client_learns_why_it_was_stopped() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[test]
+fn pushes_leave_some_of_the_disk_free() {
+    let start = |folder, keep: &str| {
+        let more = format!("limits: {{ {keep} }}\n");
+        Shed::with(folder, "", "", &more)
+    };
+    let restart = |mut shed: Shed, keep: &str| {
+        shed.child.kill().unwrap();
+        shed.child.wait().unwrap();
+        start(shed.leave(), keep)
+    };
+    let shed = start(tempfile::tempdir().unwrap(), "");
+    assert_eq!(push(&shed, "shop/f", b"code", "v1").status, 201);
+    let at = begin(&shed);
+    assert_eq!(shed.push("PATCH", &at, "", b"0123").status, 202);
+
+    // More than any disk has.
+    let shed = restart(shed, "keep_free: 1000000000GiB");
+    let image = "/v2/shop/f/manifests/v1";
+    let whole = format!("{UPLOADS}?digest={}", sha256(b"other"));
+    for (method, path) in [
+        ("POST", UPLOADS),
+        ("POST", &whole),
+        ("PATCH", &at),
+        ("PUT", image),
+    ] {
+        let body = function(b"code").to_string();
+        let got = shed.push(method, path, "", body.as_bytes());
+        says(&got, 503, "UNAVAILABLE");
+    }
+    // One that does not say its size is stopped too.
+    let mut stream = shed.open("PATCH", &at, "transfer-encoding: chunked\r\n");
+    stream.write_all(b"1\r\n4\r\n0\r\n\r\n").unwrap();
+    says(&reply(stream), 503, "UNAVAILABLE");
+    // Pulling and deleting go on.
+    assert_eq!(shed.get(image).status, 200);
+    assert_eq!(shed.send("DELETE", image, "").status, 202);
+    assert_eq!(unfinished(&shed, "shop"), 1);
+    assert_eq!(used(&shed, "shop"), 4 * 4096);
+    let free = shed.get("/metrics").text();
+    let free = free
+        .lines()
+        .find_map(|line| line.strip_prefix("goodshed_free_bytes "));
+    let free: u64 = free.unwrap().parse().unwrap();
+
+    // What a client says it will send counts before it comes, and the upload can go on.
+    let keep = format!(
+        "keep_free: {}B, file: 999999GiB, tenant: 999999GiB",
+        free / 2
+    );
+    let shed = restart(shed, &keep);
+    let much = format!("content-length: {}\r\n", free / 4 * 3);
+    says(&reply(shed.open("PATCH", &at, &much)), 503, "UNAVAILABLE");
+    let end = format!("{at}?digest={}", sha256(b"01234"));
+    assert_eq!(shed.push("PUT", &end, "", b"4").status, 201);
+}
+
+#[test]
+fn an_upload_stops_when_it_reaches_what_is_kept_free() {
+    const MIB: u64 = 1 << 20;
+    let folder = tempfile::tempdir().unwrap();
+    let shop = repository("shop/f");
+    let chunk = file(1, 1 << 20);
+    // Others write to this disk too, so it may take more than one try to begin.
+    for attempt in 0..10 {
+        let free = goodshed::space::free(folder.path()).unwrap();
+        let limits = Limits {
+            keep_free: free - 32 * MIB,
+            ..Limits::default()
+        };
+        let data = folder.path().join(attempt.to_string());
+        let store = Store::open(&data).unwrap().with_limits(limits);
+        let Ok((_, mut upload)) = store.begin(&shop, goodshed::name::Algorithm::Sha256) else {
+            continue;
+        };
+        let stopped = (0..1024).find_map(|_| upload.add(&chunk).err());
+        assert!(matches!(stopped, Some(Trouble::DiskFull(_))));
+        assert_eq!(upload.size() % MIB, 0);
+        return;
+    }
+    panic!("the disk is never quiet");
+}

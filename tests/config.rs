@@ -84,9 +84,13 @@ fn limits_have_to_make_sense() {
             "server: {{ listen: '127.0.0.1:1' }}\nlimits: {{ {limits} }}"
         ))
     };
-    assert_eq!(with("tenant: 1GiB, file: 1MiB, uploads: 1"), "");
+    assert_eq!(
+        with("tenant: 1GiB, file: 1MiB, uploads: 1, keep_free: 1MiB"),
+        ""
+    );
     assert!(with("uploads: 0").contains("limits.uploads: must be at least 1"));
     assert!(with("tenant: 5").contains("limits.tenant"));
     assert!(with("file: 0B").contains("limits.file"));
+    assert!(with("keep_free: much").contains("limits.keep_free"));
     assert!(with("files: 1B").contains("files"));
 }

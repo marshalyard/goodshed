@@ -59,11 +59,13 @@ impl Metrics {
     }
 
     /// `spans` is how many were sent and dropped, when tracing is on, and `used` the bytes of tenants.
+    /// `free` is those of the disk.
     pub fn render(
         &self,
         spans: Option<(u64, u64)>,
         guard: Option<&Guard>,
         used: &[(String, u64)],
+        free: Option<u64>,
     ) -> String {
         let mut text = Text::default();
         let counts = self.counts();
@@ -104,6 +106,11 @@ impl Metrics {
         text.head(name, "gauge", help);
         for (tenant, bytes) in used {
             text.sample(name, &format!("tenant=\"{tenant}\""), bytes);
+        }
+        if let Some(free) = free {
+            let name = "goodshed_free_bytes";
+            text.head(name, "gauge", "Bytes that are free on the disk.");
+            text.sample(name, "", free);
         }
         if let Some(guard) = guard {
             guard.metrics("goodshed", &mut text);

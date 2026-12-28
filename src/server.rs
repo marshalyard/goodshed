@@ -27,7 +27,7 @@ use crate::image::Image;
 use crate::metrics::Metrics;
 use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
 use crate::send::Sending;
-use crate::space::{NoSpace, Turn};
+use crate::space::{free, NoSpace, Turn};
 use crate::store::{Found, Store};
 use crate::upload::{Trouble, Upload};
 
@@ -252,7 +252,10 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
     let metrics = || {
         let guard = shared.access.guard();
         let used = shared.store.used();
-        shared.metrics.render(shared.tracer.counts(), guard, &used)
+        let free = free(shared.store.tenants()).ok();
+        shared
+            .metrics
+            .render(shared.tracer.counts(), guard, &used, free)
     };
     if let Some(answer) = operate(&request, || Ok(()), metrics) {
         return answer.map(Either::Left);
@@ -547,7 +550,7 @@ impl Asked<'_> {
                 refuse(StatusCode::FORBIDDEN, "DENIED", &text)
             }
             Trouble::DiskFull(problem) => {
-                eprintln!("error: the disk is full: {problem}");
+                eprintln!("error: a push was refused, as the disk is full: {problem}");
                 let text = "goodshed has no space left; try again later";
                 refuse(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", text)
             }

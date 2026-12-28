@@ -526,6 +526,7 @@ dependencies = [
  "hyper",
  "ring",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "telegraph",
