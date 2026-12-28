@@ -1,0 +1,27 @@
+# TLS in front of goodshed, with Caddy: https://caddyserver.com. Both run on the same machine:
+#
+#   GOODSHED_ADDRESS=goodshed.example caddy run --config examples/Caddyfile
+#
+# With a name that the internet knows, and port 80 or 443 reachable from there, Caddy gets a certificate
+# by itself. For one that ends in .internal or .local, it makes its own; see the README.
+{
+	# Other machines have to trust the certificate, not this one.
+	skip_install_trust
+	# Tokens must not be sent without TLS, so there is nothing to redirect.
+	auto_https disable_redirects
+}
+
+{$GOODSHED_ADDRESS} {
+	# Only the registry. /metrics and the like are not for everyone.
+	handle /v2/* {
+		reverse_proxy {$GOODSHED_UPSTREAM:127.0.0.1:8070} {
+			transport http {
+				# goodshed closes a connection that was idle for 10 seconds.
+				keepalive 5s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

@@ -9,7 +9,8 @@ digest. It follows the
 
 > **Status: early.** `docker push` and `docker pull` work, images can be deleted, and unused files are cleaned
 > up. [stationmaster](https://github.com/marshalyard/stationmaster) decides who may do what, and
-> each tenant has a limit on its space. But roundhouse does not fetch functions from it yet. The [design](https://marshalyard.github.io/docs/design/goodshed.html)
+> each tenant has a limit on its space. [roundhouse](https://github.com/marshalyard/roundhouse) fetches functions from
+> it. The [design](https://marshalyard.github.io/docs/design/goodshed.html)
 > says what comes next.
 
 ## Run it
@@ -40,7 +41,8 @@ docker pull localhost:8070/shop/alpine:v1
   Basic, with any user name, so `docker login` works. Without either, goodshed only starts if it listens on
   its own machine.
 - **Put a proxy with TLS in front** if it is reached over a network. The password or the token can be read on the way
-  otherwise, and Docker refuses to use plain HTTP except on `localhost`.
+  otherwise, and Docker refuses to use plain HTTP except on `localhost`. [Below](#reaching-it-from-other-machines)
+  is one that works.
 - A change of the config needs a restart. `SIGTERM` lets what is being sent finish, for up to 25 seconds.
 
 ## Who may do what
@@ -143,6 +145,50 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
   makes space. Pulling, deleting and cleaning go on. An upload that was stopped can go on later.
 - All tenants together may be allowed more than the disk holds, so watch `goodshed_free_bytes`.
 
+## Reaching it from other machines
+
+[`examples/Caddyfile`](examples/Caddyfile) puts [Caddy](https://caddyserver.com) in front, on the same machine. Let
+goodshed listen on `127.0.0.1:8070`, and choose a name that leads to this machine:
+
+```sh
+GOODSHED_ADDRESS=goodshed.example caddy run --config examples/Caddyfile
+```
+
+- **A name that the internet knows** gets a certificate by itself, if port 80 or 443 can be reached from there. Nothing
+  has to be done on other machines.
+- **A name inside your network,** ending in `.internal` or `.local`, gets one that Caddy makes. Each machine that uses
+  goodshed has to trust it. Copy `caddy/pki/authorities/local/root.crt` from Caddy's
+  [data folder](https://caddyserver.com/docs/conventions#data-directory) to
+  `/etc/docker/certs.d/goodshed.internal/ca.crt` there. With another port than 443, the folder is called
+  `goodshed.internal:8443`.
+- **Only `/v2/` can be reached.** `/metrics` and the other addresses stay on this machine.
+- **With another proxy,** allow large requests, pass them on as they arrive, and close idle connections to goodshed
+  after less than 10 seconds. Many proxies refuse more than a few MiB unless told otherwise.
+
+## Backup
+
+Copying the folder is enough while goodshed is stopped. While it runs, use
+[`examples/backup.sh`](examples/backup.sh), which needs `sqlite3`:
+
+```sh
+examples/backup.sh /var/lib/goodshed /backup/2026-12-28
+```
+
+- **Do not simply copy a running goodshed.** SQLite's database consists of
+  [several files](https://www.sqlite.org/howtocorrupt.html#_backup_or_restore_while_a_transaction_is_active) that change
+  together, so the copy could be broken or miss the last pushes. The script asks SQLite for a copy of each tenant's
+  database, and copies the files after it.
+- **It must take less than `storage.keep_unused`,** 24 hours by default. After that, a
+  file that the copied database needs could be cleaned up before it is copied. If a file goes away while it is copied, the script
+  stops; run it again.
+- **It has the images whose push was answered** before it began, and perhaps some that came during it.
+  Unfinished uploads are left out.
+- **Keep it secret.** It has the code of all tenants, and `identity.key`, which is goodshed's private key.
+
+To restore, stop goodshed, put the copy in place of `storage.path`, owned by the user that goodshed runs as,
+and start it. Pushes since the backup are gone; pushing again gives the same digests. Images and tags deleted since are back. Never run the old one and
+the restored one at the same time with stationmaster, as both have the same key.
+
 ## Operating it
 
 - Everything is in `storage.path`: a folder for each tenant, with its files and a SQLite database. With
@@ -180,14 +226,11 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 ```sh
 cargo test
 cargo test --test docker -- --ignored       # needs Docker
+CADDY=/usr/bin/caddy cargo test --test proxy -- --ignored --skip docker  # needs Caddy
 ```
 
 The standard's own tests are a Go program. [How to run them](tests/conformance.rs) is said there; CI does it for
 every change.
-
-## Next
-
-1. roundhouse fetches functions from here.
 
 ## License
 

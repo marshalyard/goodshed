@@ -26,6 +26,21 @@ jobs:
       - run: cargo test
       - name: Test with Docker
         run: cargo test --test docker -- --ignored
+      # A release, as users have.
+      - name: Test over TLS with Caddy
+        env:
+          VERSION: 2.11.9
+          SHA256: 5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
+        run: |
+          mkdir target/caddy && cd target/caddy
+          name=caddy_${VERSION}_linux_amd64.tar.gz
+          curl -sSfLO "https://github.com/caddyserver/caddy/releases/download/v$VERSION/$name"
+          echo "$SHA256  $name" | sha256sum --check
+          tar -xzf "$name" caddy
+          cd ../..
+          # Docker checks no certificate for 127.0.0.1, so the name leads to another address.
+          echo "$(hostname -I | cut -d' ' -f1) goodshed.internal" | sudo tee -a /etc/hosts
+          CADDY=$PWD/target/caddy/caddy cargo test --test proxy -- --ignored
       - uses: actions/checkout@v7
         with:
           repository: opencontainers/distribution-spec
