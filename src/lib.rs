@@ -9,5 +9,6 @@ pub mod metrics;
 pub mod name;
 pub mod send;
 pub mod server;
+pub mod space;
 pub mod store;
 pub mod upload;

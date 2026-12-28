@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_RANGES, ALLOW, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, LINK, LOCATION,
-    RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, ALLOW, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, EXPECT, IF_RANGE, LINK,
+    LOCATION, RANGE, RETRY_AFTER, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use serde_json::json;
 use telegraph::server::{answer, operate, serve};
 use telegraph::trace::{Context, Kind as SpanKind, Tracer};
@@ -27,6 +27,7 @@ use crate::image::Image;
 use crate::metrics::Metrics;
 use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
 use crate::send::Sending;
+use crate::space::{NoSpace, Turn};
 use crate::store::{Found, Store};
 use crate::upload::{Trouble, Upload};
 
@@ -39,6 +40,9 @@ const PAGE: usize = 1000;
 const MAX_IMAGE: usize = 4 * 1024 * 1024;
 /// How long a client may send nothing in the middle of a request.
 const SILENCE: Duration = Duration::from_secs(30);
+/// How long the rest of a refused request is still taken, and thrown away. A connection that is closed
+/// while the client sends is reset, and then the client may never see why.
+const LINGER: Duration = Duration::from_secs(5);
 const LIST: &str = "application/vnd.oci.image.index.v1+json";
 const DIGEST: HeaderName = HeaderName::from_static("docker-content-digest");
 /// Older versions of Docker look for it.
@@ -122,18 +126,40 @@ struct Refusal {
 
 /// The body of a request, for a thread that may wait.
 struct Arriving {
-    body: Incoming,
+    /// Until its end, or until it broke off.
+    body: Option<Incoming>,
+    /// The client sends nothing before it is asked to, which reading does.
+    waits: bool,
     runtime: Handle,
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let Some(mut body) = self.body.take().filter(|body| !body.is_end_stream()) else {
+            return;
+        };
+        if !self.waits {
+            self.runtime.spawn(timeout(LINGER, async move {
+                while let Some(Ok(_)) = body.frame().await {}
+            }));
+        }
+    }
 }
 
 impl Arriving {
     /// The next bytes, or `None` at the end.
     fn next(&mut self) -> Result<Option<Bytes>, Refusal> {
-        let body = &mut self.body;
+        self.waits = false;
         loop {
+            let Some(body) = &mut self.body else {
+                return Ok(None);
+            };
             let frame = async { timeout(SILENCE, body.frame()).await };
             let problem = match self.runtime.block_on(frame) {
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.body = None;
+                    return Ok(None);
+                }
                 Ok(Some(Ok(frame))) => match frame.into_data() {
                     Ok(bytes) => return Ok(Some(bytes)),
                     Err(_) => continue,
@@ -141,6 +167,7 @@ impl Arriving {
                 Ok(Some(Err(_))) => (StatusCode::BAD_REQUEST, "the request broke off"),
                 Err(_) => (StatusCode::REQUEST_TIMEOUT, "nothing arrived for too long"),
             };
+            self.body = None;
             return Err(refuse(problem.0, "BLOB_UPLOAD_INVALID", problem.1));
         }
     }
@@ -224,7 +251,8 @@ async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
 async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
     let metrics = || {
         let guard = shared.access.guard();
-        shared.metrics.render(shared.tracer.counts(), guard)
+        let used = shared.store.used();
+        shared.metrics.render(shared.tracer.counts(), guard, &used)
     };
     if let Some(answer) = operate(&request, || Ok(()), metrics) {
         return answer.map(Either::Left);
@@ -237,9 +265,13 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
     let work = {
         let shared = shared.clone();
         let (mut head, body) = request.into_parts();
-        let runtime = Handle::current();
+        let body = Arriving {
+            body: Some(body),
+            waits: head.headers.contains_key(EXPECT),
+            runtime: Handle::current(),
+        };
         // The database and the files are used here.
-        tokio::task::spawn_blocking(move || handle(&shared, &mut head, Arriving { body, runtime }))
+        tokio::task::spawn_blocking(move || handle(&shared, &mut head, body))
     };
     let answer = work.await.unwrap_or_else(|problem| {
         Err(failed(problem.to_string())) // It panicked.
@@ -423,7 +455,12 @@ impl Asked<'_> {
         let algorithm = self.says("digest-algorithm").map(str::parse).transpose();
         let algorithm = algorithm.map_err(invalid)?.unwrap_or(Algorithm::Sha256);
         let algorithm = digest.as_ref().map_or(algorithm, Digest::algorithm);
-        let (id, mut upload) = store.begin(&self.repository, algorithm).map_err(failed)?;
+        let _turn = match digest {
+            Some(_) => Some(self.turn()?),
+            None => None,
+        };
+        let begun = store.begin(&self.repository, algorithm);
+        let (id, mut upload) = begun.map_err(|trouble| self.trouble(trouble))?;
         let Some(digest) = digest else {
             return Ok(self.state(StatusCode::ACCEPTED, &id, 0));
         };
@@ -457,6 +494,7 @@ impl Asked<'_> {
     }
 
     fn go_on(&self, id: &str, mut body: Arriving) -> Result<Answer, Refusal> {
+        let _turn = self.turn()?;
         let mut upload = self.resume(id)?;
         self.receive(id, &mut upload, &mut body)?;
         Ok(self.state(StatusCode::ACCEPTED, id, upload.size()))
@@ -466,6 +504,7 @@ impl Asked<'_> {
         let digest = self.says("digest").unwrap_or("").parse();
         let digest =
             digest.map_err(|text| refuse(StatusCode::BAD_REQUEST, "DIGEST_INVALID", text))?;
+        let _turn = self.turn()?;
         let mut upload = self.resume(id)?;
         self.receive(id, &mut upload, &mut body)?;
         self.keep(upload, &digest)
@@ -473,14 +512,57 @@ impl Asked<'_> {
 
     fn resume(&self, id: &str) -> Result<Upload, Refusal> {
         let upload = self.shared.store.resume(&self.repository, id);
-        upload.map_err(|trouble| match trouble {
+        upload.map_err(|trouble| self.trouble(trouble))
+    }
+
+    /// Lets this request send something, if not too many of the tenant do.
+    fn turn(&self) -> Result<Turn, Refusal> {
+        let space = self.shared.store.space(self.repository.tenant());
+        let space = space.map_err(failed)?;
+        space.turn().ok_or_else(|| {
+            let most = space.limits().uploads;
+            let text = format!("only {most} uploads of a tenant can run at once; try again");
+            refuse(StatusCode::TOO_MANY_REQUESTS, "TOOMANYREQUESTS", &text)
+                .with(RETRY_AFTER, "1".into())
+        })
+    }
+
+    fn trouble(&self, trouble: Trouble) -> Refusal {
+        match trouble {
             Trouble::Unknown => unknown("BLOB_UPLOAD_UNKNOWN", "upload"),
             Trouble::Busy => {
                 let text = "another request still adds to this upload";
                 refuse(StatusCode::CONFLICT, "BLOB_UPLOAD_INVALID", text)
             }
-            Trouble::Failed(problem) => failed(problem.to_string()),
-        })
+            Trouble::TooLarge(most) => {
+                let text = format!("a file has at most {most} bytes");
+                refuse(StatusCode::PAYLOAD_TOO_LARGE, "SIZE_INVALID", &text)
+            }
+            Trouble::NoSpace(NoSpace { left, limit }) => {
+                let tenant = self.repository.tenant();
+                let text = format!(
+                    "the tenant {tenant} may use {limit} bytes and has {left} left; what is deleted \
+                     makes space later, once nothing has used it for a while"
+                );
+                refuse(StatusCode::FORBIDDEN, "DENIED", &text)
+            }
+            Trouble::DiskFull(problem) => {
+                eprintln!("error: the disk is full: {problem}");
+                let text = "goodshed has no space left; try again later";
+                refuse(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", text)
+            }
+            Trouble::Failed(problem) => failed(problem),
+        }
+    }
+
+    /// For an upload that got into trouble. One that is too large is over, and gives its space back.
+    fn stop(&self, upload: &mut Upload, trouble: Trouble) -> Refusal {
+        if matches!(trouble, Trouble::TooLarge(_) | Trouble::NoSpace(_)) {
+            if let Err(problem) = upload.discard() {
+                eprintln!("error: cannot discard an upload: {problem}");
+            }
+        }
+        self.trouble(trouble)
     }
 
     /// Adds what the client sends to an upload.
@@ -508,12 +590,18 @@ impl Asked<'_> {
                 return Err(wrong("Content-Range and Content-Length do not agree"));
             }
         }
+        // Before anything is sent for nothing.
+        let sent = self.header(&CONTENT_LENGTH);
+        let sent = sent.and_then(|sent| sent.parse().ok()).unwrap_or(0);
+        if let Err(trouble) = upload.fits(sent) {
+            return Err(self.stop(upload, trouble));
+        }
         let before = upload.size();
         let result = loop {
             match body.next() {
                 Ok(Some(bytes)) => {
-                    if let Err(problem) = upload.add(&bytes) {
-                        break Err(failed(problem.to_string()));
+                    if let Err(trouble) = upload.add(&bytes) {
+                        break Err(self.stop(upload, trouble));
                     }
                 }
                 Ok(None) => break Ok(()),
@@ -528,7 +616,7 @@ impl Asked<'_> {
 
     fn keep(&self, upload: Upload, digest: &Digest) -> Result<Answer, Refusal> {
         let kept = self.shared.store.finish(&self.repository, upload, digest);
-        if kept.map_err(failed)? {
+        if kept.map_err(|trouble| self.trouble(trouble))? {
             return Ok(self.stored("blobs", digest));
         }
         let text = "what arrived has another digest";
@@ -536,6 +624,7 @@ impl Asked<'_> {
     }
 
     fn push_image(&self, reference: &Reference, mut body: Arriving) -> Result<Answer, Refusal> {
+        let _turn = self.turn()?;
         let mut content = Vec::new();
         while let Some(bytes) = body.next()? {
             if content.len() + bytes.len() > MAX_IMAGE {
@@ -569,7 +658,7 @@ impl Asked<'_> {
         let image = image.map_err(|text| invalid(&text))?;
         let store = &self.shared.store;
         let missing = store.put_image(&self.repository, &digest, &image, &content, &tags);
-        let missing = missing.map_err(failed)?;
+        let missing = missing.map_err(|trouble| self.trouble(trouble))?;
         if let Some(one) = missing.first() {
             let count = missing.len();
             let text =

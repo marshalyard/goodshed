@@ -131,3 +131,27 @@ fn docker_signs_in_with_a_token() {
     let by = format!("as [\"v1\"] by {CI}\n");
     assert!(shed.log().contains(&by), "{}", shed.log());
 }
+
+#[test]
+#[ignore = "needs Docker"]
+fn docker_says_that_a_tenant_has_no_space() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(&folder.path().join("data")).unwrap();
+    add_container(&store, "shop/empty", "v1");
+    drop(store);
+    // Two blocks: the image has a layer, a config and its own document.
+    let shed = Shed::with(folder, "", "", "limits: { tenant: 8KiB }\n");
+    let image = format!("{}/shop/empty:v1", shed.address);
+    let copy = format!("{}/bank/empty:v1", shed.address);
+    let pulled = docker(&shed, &["pull", &image], "");
+    assert!(pulled.status.success(), "{pulled:?}");
+    docker(&shed, &["tag", &image, &copy], "");
+    let pushed = docker(&shed, &["push", &copy], "");
+    docker(&shed, &["image", "rm", &copy, &image], "");
+    assert!(!pushed.status.success(), "{pushed:?}");
+    let text = String::from_utf8_lossy(&pushed.stderr);
+    assert!(
+        text.contains("the tenant bank may use 8192 bytes"),
+        "{text}"
+    );
+}

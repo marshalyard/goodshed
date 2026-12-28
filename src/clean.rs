@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::name::{Digest, Reference, Repository};
+use crate::space::{cost, COST};
 use crate::store::{lock, now, text, Store};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,15 +129,15 @@ impl Store {
         let mut cleaned = Cleaned::default();
         let folder = self.tenants().join(tenant);
         let wrong = |problem: io::Error| format!("{}: {problem}", folder.display());
+        // First, as what is deleted later has to be among what was counted.
+        let space = self.space(tenant)?;
         let uploads = folder.join("uploads");
         for name in names(&uploads).map_err(wrong)? {
             let old = SystemTime::now().checked_sub(keep);
             let old = old.unwrap_or(SystemTime::UNIX_EPOCH);
-            if self
-                .uploads
-                .discard_older(&uploads.join(name), old)
-                .map_err(wrong)?
-            {
+            let discarded = self.uploads.discard_older(&uploads.join(name), old);
+            if let Some(size) = discarded.map_err(wrong)? {
+                space.give_back(cost(size));
                 cleaned.uploads += 1;
             }
         }
@@ -149,6 +150,9 @@ impl Store {
         {
             let mut db = lock(&db);
             let change = db.transaction().map_err(text)?;
+            let sum = format!("SELECT coalesce(sum({COST}), 0) FROM files WHERE {UNUSED}");
+            let sum = change.query_row(&sum, [since], |row| row.get(0));
+            let sum = sum.map_err(text)?;
             let held = format!(
                 "DELETE FROM held WHERE digest IN (SELECT digest FROM files WHERE {UNUSED})"
             );
@@ -157,6 +161,7 @@ impl Store {
                 .and_then(|_| change.execute(&format!("DELETE FROM files WHERE {UNUSED}"), [since]))
                 .and_then(|_| change.commit())
                 .map_err(text)?;
+            space.give_back(sum);
         }
         // Then all that no longer is in the list. A crash can have left such files, too.
         for algorithm in ["sha256", "sha512"] {
@@ -192,7 +197,7 @@ fn exists(db: &Connection, table: &str, what: [&str; 2]) -> rusqlite::Result<boo
 }
 
 /// What is in a folder. Nothing, if it is not there.
-fn names(folder: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn names(folder: &Path) -> io::Result<Vec<String>> {
     let all = match fs::read_dir(folder) {
         Err(problem)
             if matches!(

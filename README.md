@@ -8,9 +8,8 @@ digest. It follows the
 `docker push` uses.
 
 > **Status: early.** `docker push` and `docker pull` work, images can be deleted, and unused files are cleaned
-> up. [stationmaster](https://github.com/marshalyard/stationmaster) decides who may do what. But there are no limits on
-> space, and roundhouse does not fetch functions from it yet. So let only those use it whom you trust with your disk.
-> The [design](https://marshalyard.github.io/docs/design/goodshed.html)
+> up. [stationmaster](https://github.com/marshalyard/stationmaster) decides who may do what, and
+> each tenant has a limit on its space. But roundhouse does not fetch functions from it yet. The [design](https://marshalyard.github.io/docs/design/goodshed.html)
 > says what comes next.
 
 ## Run it
@@ -126,6 +125,22 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 - An image type that names its files in fields other than `config`, `layers`, `blobs` and `manifests` can be stored, but
   goodshed does not know that it uses them, and cleans them up.
 
+## Limits
+
+| Setting | Default | More gets |
+|---|---|---|
+| `limits.tenant` | 5 GiB for all that one tenant keeps, with unfinished uploads | `403` |
+| `limits.file` | 2 GiB for one file | `413` |
+| `limits.uploads` | 16 requests of one tenant that send something at once | `429`, and to try again after a second |
+
+- **A file counts once** for a tenant, however many images and repositories use it, and in whole blocks of 4 KiB.
+- **Space is counted while bytes arrive.** An upload that goes over a limit is over, and its space is free at once.
+- **What you delete makes space later,** after `storage.keep_unused`, as [described above](#deleting). A tenant that has no
+  space left can still pull and delete.
+- **A lower limit deletes nothing.** The tenant cannot push until it has less.
+- **When the disk is full,** pushes get `503`. All tenants together may have more than the disk holds, so watch how
+  much is free.
+
 ## Operating it
 
 - Everything is in `storage.path`: a folder for each tenant, with its files and a SQLite database. With
@@ -145,6 +160,7 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 | `goodshed_received_bytes_total` | bytes received, by `tenant` |
 | `goodshed_deletes_total` | images deleted, by `tenant` |
 | `goodshed_cleaned_bytes_total` | bytes of unused files deleted, by `tenant` |
+| `goodshed_used_bytes` | space that counts for the limit, by `tenant` |
 | `goodshed_access_checks_total` | requests that were checked, by `result`: `allowed`, `denied`, or `unknown` callers |
 | `goodshed_stationmaster_connected` | whether stationmaster can be reached: 1 or 0 |
 | `goodshed_policies_age_seconds` | for how long the copy of the policies may have been out of date |
@@ -168,7 +184,7 @@ every change.
 
 ## Next
 
-1. Limits on the space of each tenant.
+1. Pushes stop before the disk is full.
 2. roundhouse fetches functions from here.
 
 ## License

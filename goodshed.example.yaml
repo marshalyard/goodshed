@@ -6,6 +6,10 @@ server:
 storage:
   path: ./target/storage        # default /var/lib/goodshed
   keep_unused: 24h              # how long files stay that no image uses, and uploads that broke off
+limits:
+  tenant: 5GiB                  # all that one tenant keeps, with unfinished uploads; more gets 403
+  file: 2GiB                    # one file; a larger one gets 413
+  uploads: 16                   # requests of one tenant that send something at once; more get 429
 # Off unless set. Then stationmaster's policies decide who may do what, and there can be no password.
 # stationmaster:
 #   url: http://localhost:8060

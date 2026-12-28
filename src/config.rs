@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, Check, StationmasterFile, TracingFile};
+use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
 use telegraph::guard::Settings;
+
+use crate::space::Limits;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -20,6 +22,7 @@ pub struct Config {
     pub storage: PathBuf,
     /// How long a file stays that no image uses, and an upload that nobody goes on with.
     pub keep_unused: Duration,
+    pub limits: Limits,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
 }
@@ -33,6 +36,8 @@ struct File {
     server: ServerFile,
     #[serde(default)]
     storage: StorageFile,
+    #[serde(default)]
+    limits: LimitsFile,
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
@@ -50,6 +55,14 @@ struct ServerFile {
 struct StorageFile {
     path: Option<String>,
     keep_unused: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    tenant: Option<String>,
+    file: Option<String>,
+    uploads: Option<usize>,
 }
 
 /// Reads a config file's `text`. `env` looks up environment variables.
@@ -82,6 +95,15 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         Duration::from_secs(24 * 60 * 60),
         duration,
     );
+    let default = Limits::default();
+    let limits = Limits {
+        tenant: check.value("limits.tenant", file.limits.tenant, default.tenant, size),
+        file: check.value("limits.file", file.limits.file, default.file, size),
+        uploads: file.limits.uploads.unwrap_or(default.uploads),
+    };
+    if limits.uploads == 0 {
+        check.fail("limits.uploads", "must be at least 1");
+    }
     let tracing = check.tracing(file.tracing);
     check.finish(Config {
         listen,
@@ -89,6 +111,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         stationmaster,
         storage,
         keep_unused,
+        limits,
         tracing,
     })
 }

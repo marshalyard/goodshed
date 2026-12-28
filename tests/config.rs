@@ -19,6 +19,8 @@ fn the_example_is_a_good_config() {
         (config.keep_unused, default.as_secs()),
         (default, 24 * 60 * 60)
     );
+    // The example shows the defaults.
+    assert_eq!(config.limits, goodshed::space::Limits::default());
     // Also with everything that is commented out.
     let all: String = text
         .lines()
@@ -73,4 +75,18 @@ fn without_a_password_only_this_machine_can_be_served() {
     assert!(problems("server: { password: '' }").contains("must not be empty"));
     assert!(problems("server: { password: '${NONE}' }").contains("`NONE` is not set"));
     assert!(problems("server: { pasword: x }").contains("pasword"));
+}
+
+#[test]
+fn limits_have_to_make_sense() {
+    let with = |limits: &str| {
+        problems(&format!(
+            "server: {{ listen: '127.0.0.1:1' }}\nlimits: {{ {limits} }}"
+        ))
+    };
+    assert_eq!(with("tenant: 1GiB, file: 1MiB, uploads: 1"), "");
+    assert!(with("uploads: 0").contains("limits.uploads: must be at least 1"));
+    assert!(with("tenant: 5").contains("limits.tenant"));
+    assert!(with("file: 0B").contains("limits.file"));
+    assert!(with("files: 1B").contains("files"));
 }

@@ -58,8 +58,13 @@ impl Metrics {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `spans` is how many were sent and dropped, when tracing is on.
-    pub fn render(&self, spans: Option<(u64, u64)>, guard: Option<&Guard>) -> String {
+    /// `spans` is how many were sent and dropped, when tracing is on, and `used` the bytes of tenants.
+    pub fn render(
+        &self,
+        spans: Option<(u64, u64)>,
+        guard: Option<&Guard>,
+        used: &[(String, u64)],
+    ) -> String {
         let mut text = Text::default();
         let counts = self.counts();
         let name = "goodshed_requests_total";
@@ -93,6 +98,12 @@ impl Metrics {
             for (tenant, value) in values {
                 text.sample(&name, &format!("tenant=\"{tenant}\""), value);
             }
+        }
+        let name = "goodshed_used_bytes";
+        let help = "Space that counts for the limit of a tenant, with unfinished uploads.";
+        text.head(name, "gauge", help);
+        for (tenant, bytes) in used {
+            text.sample(name, &format!("tenant=\"{tenant}\""), bytes);
         }
         if let Some(guard) = guard {
             guard.metrics("goodshed", &mut text);

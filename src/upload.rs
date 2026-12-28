@@ -4,6 +4,7 @@
 //! cannot be used from another one, and nothing else has to be remembered.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use crate::name::{Algorithm, Digest, Hash};
+use crate::space::{NoSpace, Share, Space};
 
 /// The hash of what is there of an upload so far, and how much that is. It saves reading the file again.
 type Known = (Hash, u64);
@@ -27,23 +29,91 @@ pub struct Upload {
     hash: Hash,
     /// It is no longer there under `path`.
     gone: bool,
+    share: Share,
     all: Uploads,
 }
 
-/// Why an upload cannot go on.
+/// Why an upload cannot go on, or something cannot be stored.
 #[derive(Debug)]
 pub enum Trouble {
     Busy,
     Unknown,
-    Failed(io::Error),
+    /// More than this is not allowed for one file.
+    TooLarge(u64),
+    /// The tenant has no space left.
+    NoSpace(NoSpace),
+    /// Nobody has, as the disk is full.
+    DiskFull(String),
+    Failed(String),
+}
+
+impl Trouble {
+    /// What went wrong with `what`.
+    pub fn with(what: impl Display, problem: &io::Error) -> Self {
+        let text = format!("{what}: {problem}");
+        match problem.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::DiskFull(text),
+            _ => Self::Failed(text),
+        }
+    }
+}
+
+impl From<NoSpace> for Trouble {
+    fn from(none: NoSpace) -> Self {
+        Self::NoSpace(none)
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(problem: String) -> Self {
+        Self::Failed(problem)
+    }
+}
+
+impl From<rusqlite::Error> for Trouble {
+    fn from(problem: rusqlite::Error) -> Self {
+        let full = problem.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull);
+        let text = format!("the database: {problem}");
+        if full {
+            Self::DiskFull(text)
+        } else {
+            Self::Failed(text)
+        }
+    }
 }
 
 impl Uploads {
-    /// Starts an upload, or goes on with one. `start` is the algorithm of a new one.
-    pub fn open(&self, path: &Path, start: Option<Algorithm>) -> Result<Upload, Trouble> {
+    /// Starts an upload in the space of its tenant.
+    pub fn begin(
+        &self,
+        path: &Path,
+        algorithm: Algorithm,
+        space: &Arc<Space>,
+    ) -> Result<Upload, Trouble> {
+        let share = Share::new(space.clone())?;
+        self.open(path, Some(algorithm), |_| Ok(share))
+    }
+
+    /// Goes on with an upload. `space` is only asked for once the upload is there, and nobody else can
+    /// add to it.
+    pub fn resume(
+        &self,
+        path: &Path,
+        space: impl FnOnce() -> Result<Arc<Space>, String>,
+    ) -> Result<Upload, Trouble> {
+        self.open(path, None, |size| Ok(Share::of(space()?, size)))
+    }
+
+    /// `start` is the algorithm of a new one.
+    fn open(
+        &self,
+        path: &Path,
+        start: Option<Algorithm>,
+        share: impl FnOnce(u64) -> Result<Share, Trouble>,
+    ) -> Result<Upload, Trouble> {
         let failed = |problem: io::Error| match problem.kind() {
             io::ErrorKind::NotFound if start.is_none() => Trouble::Unknown,
-            _ => Trouble::Failed(problem),
+            _ => Trouble::with(path.display(), &problem),
         };
         let mut options = OpenOptions::new();
         options.append(true).create_new(start.is_some());
@@ -65,33 +135,38 @@ impl Uploads {
             self.lock().remove(path);
             failed(problem)
         })?;
+        let share = share(size).inspect_err(|_| {
+            self.lock().insert(path.into(), Some((hash.clone(), size)));
+        })?;
         Ok(Upload {
             path: path.into(),
             file,
             size,
             hash,
             gone: false,
+            share,
             all: self.clone(),
         })
     }
 
-    /// Deletes an upload if nothing was added to it since `time`. Says whether it did.
-    pub fn discard_older(&self, path: &Path, time: SystemTime) -> io::Result<bool> {
+    /// Deletes an upload if nothing was added to it since `time`. Gives the size of what
+    /// it deleted.
+    pub fn discard_older(&self, path: &Path, time: SystemTime) -> io::Result<Option<u64>> {
         // Until the end, so that nobody goes on with it now.
         let mut all = self.lock();
         if matches!(all.get(path), Some(None)) {
-            return Ok(false);
+            return Ok(None);
         }
         let there = match fs::metadata(path) {
-            Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(None),
             there => there?,
         };
         if there.modified()? > time {
-            return Ok(false);
+            return Ok(None);
         }
         fs::remove_file(path)?;
         all.remove(path);
-        Ok(true)
+        Ok(Some(there.len()))
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Option<Known>>> {
@@ -104,11 +179,32 @@ impl Upload {
         self.size
     }
 
-    pub fn add(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.write_all(bytes)?;
+    /// Whether so many bytes more are allowed.
+    pub fn fits(&self, more: u64) -> Result<(), Trouble> {
+        let size = self.larger(more)?;
+        Ok(self.share.fits(size)?)
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) -> Result<(), Trouble> {
+        let size = self.larger(bytes.len() as u64)?;
+        self.share.grow(size)?;
+        if let Err(problem) = self.file.write_all(bytes) {
+            // Some of it may be there, and would count for nobody.
+            if self.file.set_len(self.size).is_ok() {
+                self.share.shrink(self.size);
+            }
+            return Err(Trouble::with(self.path.display(), &problem));
+        }
         self.hash.add(bytes);
-        self.size += bytes.len() as u64;
+        self.size = size;
         Ok(())
+    }
+
+    fn larger(&self, more: u64) -> Result<u64, Trouble> {
+        let most = self.share.limits().file;
+        let size = self.size.checked_add(more);
+        size.filter(|size| *size <= most)
+            .ok_or(Trouble::TooLarge(most))
     }
 
     /// The digest of what is there.
@@ -124,14 +220,19 @@ impl Upload {
         self.file.sync_all()
     }
 
-    /// Gives a saved file its place, for good.
-    pub fn place(mut self, at: &Path) -> io::Result<()> {
+    /// Gives a saved file its place, for good. Its space is still to be kept.
+    pub fn place(mut self, at: &Path) -> io::Result<Share> {
         fs::rename(&self.path, at)?;
         self.gone = true;
-        File::open(at.parent().expect("a file is in a folder"))?.sync_all()
+        File::open(at.parent().expect("a file is in a folder"))?.sync_all()?;
+        Ok(self.share.pass_on())
     }
 
-    pub fn discard(mut self) -> io::Result<()> {
+    /// Nobody can go on with it after this.
+    pub fn discard(&mut self) -> io::Result<()> {
+        if self.gone {
+            return Ok(());
+        }
         fs::remove_file(&self.path)?;
         self.gone = true;
         Ok(())
@@ -144,6 +245,7 @@ impl Drop for Upload {
         if self.gone {
             all.remove(&self.path);
         } else {
+            self.share.keep();
             let known = (self.hash.clone(), self.size);
             all.insert(self.path.clone(), Some(known));
         }

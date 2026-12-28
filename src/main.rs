@@ -54,7 +54,7 @@ fn load(path: &str) -> Result<Config, String> {
 
 fn run(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let store = Store::open(&config.storage)?;
+    let store = Store::open(&config.storage)?.with_limits(config.limits);
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let result = runtime.block_on(serve(config, store));
     // Without waiting for a cleaning, or for uploads that were cut off. Both can end at any point.

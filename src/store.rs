@@ -20,8 +20,10 @@ use std::time::{Duration, SystemTime};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use crate::clean::names;
 use crate::image::Image;
 use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
+use crate::space::{cost, Limits, Share, Space, COST};
 use crate::upload::{Trouble, Upload, Uploads};
 
 /// The version of the tables below.
@@ -91,6 +93,9 @@ pub struct Store {
     tenants: PathBuf,
     open: Mutex<HashMap<String, Database>>,
     pub(crate) uploads: Uploads,
+    limits: Limits,
+    /// Of the tenants that did something since the start.
+    spaces: Mutex<HashMap<String, Arc<Space>>>,
     /// Held for as long as this is there.
     _lock: File,
 }
@@ -117,8 +122,50 @@ impl Store {
             tenants,
             open: Mutex::default(),
             uploads: Uploads::default(),
+            limits: Limits::default(),
+            spaces: Mutex::default(),
             _lock: lock,
         })
+    }
+
+    /// With other limits. This is for the start, before anything is counted.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The space of a tenant. What it has is added up the first time. The database must not be locked
+    /// by the caller.
+    pub fn space(&self, tenant: &str) -> Result<Arc<Space>, String> {
+        let mut spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(space) = spaces.get(tenant) {
+            return Ok(space.clone());
+        }
+        let mut used = 0;
+        if let Some(db) = self.tenant(tenant, false)? {
+            let sum = format!("SELECT coalesce(sum({COST}), 0) FROM files");
+            let sum = lock(&db).query_row(&sum, [], |row| row.get(0));
+            used = sum.map_err(text)?;
+        }
+        let folder = self.tenants.join(tenant).join("uploads");
+        let wrong = |problem: io::Error| format!("{}: {problem}", folder.display());
+        for name in names(&folder).map_err(wrong)? {
+            used += cost(fs::metadata(folder.join(name)).map_err(wrong)?.len());
+        }
+        let space = Arc::new(Space::new(self.limits, used));
+        spaces.insert(tenant.into(), space.clone());
+        Ok(space)
+    }
+
+    /// How much each tenant has, of those that were counted.
+    pub fn used(&self) -> Vec<(String, u64)> {
+        let spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all: Vec<_> = spaces
+            .iter()
+            .map(|(tenant, space)| (tenant.clone(), space.used()))
+            .collect();
+        all.sort();
+        all
     }
 
     /// The folder with one for each tenant.
@@ -228,23 +275,34 @@ impl Store {
     }
 
     /// Starts an upload and says what it is called.
-    pub fn begin(&self, to: &Repository, algorithm: Algorithm) -> Result<(String, Upload), String> {
+    pub fn begin(
+        &self,
+        to: &Repository,
+        algorithm: Algorithm,
+    ) -> Result<(String, Upload), Trouble> {
+        self.begin_in(&self.space(to.tenant())?, to, algorithm)
+    }
+
+    fn begin_in(
+        &self,
+        space: &Arc<Space>,
+        to: &Repository,
+        algorithm: Algorithm,
+    ) -> Result<(String, Upload), Trouble> {
         let mut random = [0; 16];
         let filled = SystemRandom::new().fill(&mut random);
-        filled.map_err(|_| "there are no random numbers")?;
+        filled.map_err(|_| "there are no random numbers".to_string())?;
         let id = format!("{:032x}", u128::from_be_bytes(random));
         let path = self.unfinished(to, &id).expect("made like one");
         let folder = path.parent().expect("a file is in a folder");
-        let started = make_folder(folder).map_err(Trouble::Failed);
-        let upload = started.and_then(|()| self.uploads.open(&path, Some(algorithm)));
-        let upload = upload.map_err(|problem| format!("{}: {problem:?}", path.display()))?;
-        Ok((id, upload))
+        make_folder(folder).map_err(|problem| Trouble::with(folder.display(), &problem))?;
+        Ok((id, self.uploads.begin(&path, algorithm, space)?))
     }
 
     /// Goes on with an upload to the same repository.
     pub fn resume(&self, to: &Repository, id: &str) -> Result<Upload, Trouble> {
         let path = self.unfinished(to, id).ok_or(Trouble::Unknown)?;
-        self.uploads.open(&path, None)
+        self.uploads.resume(&path, || self.space(to.tenant()))
     }
 
     /// How much of an upload is there. `None` if there is no such upload.
@@ -273,8 +331,8 @@ impl Store {
         to: &Repository,
         mut upload: Upload,
         digest: &Digest,
-    ) -> Result<bool, String> {
-        let wrong = |problem: io::Error| format!("{digest}: {problem}");
+    ) -> Result<bool, Trouble> {
+        let wrong = |problem: io::Error| Trouble::with(digest, &problem);
         if upload.digest(digest.algorithm()).map_err(wrong)? != *digest {
             upload.discard().map_err(wrong)?;
             return Ok(false);
@@ -285,12 +343,14 @@ impl Store {
         let db = self.tenant(to.tenant(), true)?;
         let db = db.expect("made if there is none");
         let mut db = lock(&db);
-        self.place(to, upload, digest)?;
-        let change = db.transaction().map_err(text)?;
-        list(&change, digest, size)
-            .and_then(|()| hold(&change, to, digest))
-            .and_then(|()| change.commit())
-            .map_err(text)?;
+        let mut share = self.place(to, upload, digest)?;
+        let change = db.transaction()?;
+        let new = list(&change, digest, size)?;
+        hold(&change, to, digest)?;
+        change.commit()?;
+        if new {
+            share.keep();
+        }
         Ok(true)
     }
 
@@ -316,25 +376,33 @@ impl Store {
         image: &Image,
         content: &[u8],
         tags: &[Tag],
-    ) -> Result<Vec<Digest>, String> {
+    ) -> Result<Vec<Digest>, Trouble> {
+        let space = self.space(to.tenant())?;
         let db = self
             .tenant(to.tenant(), true)?
             .expect("made if there is none");
         // Kept until the end, so that nothing which was found is gone by then.
         let mut db = lock(&db);
         let change = db.transaction_with_behavior(TransactionBehavior::Immediate);
-        let change = change.map_err(text)?;
-        let missing = missing(&change, to, &image.needs).map_err(text)?;
+        let change = change?;
+        let missing = missing(&change, to, &image.needs)?;
         if !missing.is_empty() {
             return Ok(missing);
         }
-        let (_, mut upload) = self.begin(to, digest.algorithm())?;
-        let written = upload.add(content).and_then(|()| upload.save());
-        written.map_err(|problem| format!("{digest}: {problem}"))?;
-        self.place(to, upload, digest)?;
-        add(&change, to, digest, image, content.len(), tags)
-            .and_then(|()| change.commit())
-            .map_err(text)?;
+        let (_, mut upload) = self.begin_in(&space, to, digest.algorithm())?;
+        if let Err(trouble) = upload.add(content) {
+            // Nobody knows what it is called, and could go on with it.
+            let _ = upload.discard();
+            return Err(trouble);
+        }
+        let saved = upload.save();
+        saved.map_err(|problem| Trouble::with(digest, &problem))?;
+        let mut share = self.place(to, upload, digest)?;
+        let new = add(&change, to, digest, image, content.len(), tags)?;
+        change.commit()?;
+        if new {
+            share.keep();
+        }
         Ok(missing)
     }
 
@@ -374,11 +442,11 @@ impl Store {
 
     /// Gives a file its place. The database has to be locked until the file is listed there, as a cleaning
     /// deletes files that are not.
-    fn place(&self, to: &Repository, upload: Upload, digest: &Digest) -> Result<(), String> {
+    fn place(&self, to: &Repository, upload: Upload, digest: &Digest) -> Result<Share, Trouble> {
         let path = self.path(to, digest);
         make_folder(path.parent().expect("a file is in a folder"))
             .and_then(|()| upload.place(&path))
-            .map_err(|problem| format!("{}: {problem}", path.display()))
+            .map_err(|problem| Trouble::with(path.display(), &problem))
     }
 
     fn found(&self, repository: &Repository, digest: Digest, size: u64) -> Result<Found, String> {
@@ -457,10 +525,13 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn list(db: &Connection, digest: &Digest, size: u64) -> rusqlite::Result<()> {
+/// Says whether the file is new.
+fn list(db: &Connection, digest: &Digest, size: u64) -> rusqlite::Result<bool> {
+    let there = "SELECT EXISTS (SELECT 1 FROM files WHERE digest = ?)";
+    let there: bool = db.query_row(there, [digest.to_string()], |row| row.get(0))?;
     let file = "INSERT INTO files VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen";
-    db.execute(file, params![digest.to_string(), size, now()])
-        .map(|_| ())
+    db.execute(file, params![digest.to_string(), size, now()])?;
+    Ok(!there)
 }
 
 fn see(db: &Connection, file: &Digest) -> rusqlite::Result<()> {
@@ -506,8 +577,8 @@ fn add(
     image: &Image,
     size: usize,
     tags: &[Tag],
-) -> rusqlite::Result<()> {
-    list(db, digest, size as u64)?;
+) -> rusqlite::Result<bool> {
+    let new = list(db, digest, size as u64)?;
     let (name, id) = (repository.name(), digest.to_string());
     let one = "INSERT INTO images VALUES (?, ?, ?) \
                ON CONFLICT DO UPDATE SET media_type = excluded.media_type";
@@ -527,7 +598,7 @@ fn add(
         let tagged = "INSERT OR REPLACE INTO tags VALUES (?, ?, ?)";
         db.execute(tagged, params![name, tag.as_str(), id])?;
     }
-    Ok(())
+    Ok(new)
 }
 
 /// Makes a folder and those that it is in, so that they are still there after a power cut.
