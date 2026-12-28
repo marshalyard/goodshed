@@ -1,0 +1,29 @@
+[package]
+name = "goodshed"
+# A placeholder: the version is the git tag.
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "The registry for the code of functions: an OCI registry for WebAssembly and container images."
+repository = "https://github.com/marshalyard/goodshed"
+readme = "README.md"
+keywords = ["oci", "registry", "containers", "wasm"]
+publish = false
+
+[dependencies]
+base64 = "0.23"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = "1"
+ring = "0.17"
+# SQLite is compiled in, so that there is nothing to install.
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.6.1" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # A new advisory can break a tree that passed yesterday.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Test with Docker
+        run: cargo test --test docker -- --ignored
+      - uses: actions/checkout@v7
+        with:
+          repository: opencontainers/distribution-spec
+          ref: 97274622c11112caa21efb8c52acca3c6b8fa7f1
+          path: target/standard
+      - name: Run the standard's own tests
+        run: |
+          (cd target/standard/conformance && go build -o ../../conformance .)
+          CONFORMANCE=$PWD/target/conformance cargo test --test conformance -- --ignored --nocapture
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          # Built and run on ARM itself, as for a Raspberry Pi.
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./tests/image.sh
