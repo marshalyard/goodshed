@@ -127,7 +127,7 @@ fn part_of_a_file_can_be_asked_for() {
     let mut file = None;
     let shed = Shed::new("", |store| {
         file = Some(add(store, "a", b"0123456789", &[]).0);
-        store.put_file(&repository("a"), b"").unwrap();
+        put_file(store, &repository("a"), b"");
     });
     let path = format!("/v2/a/blobs/{}", file.unwrap());
     let part = |range: &str| shed.send("GET", &path, &format!("Range: {range}\r\n"));
@@ -179,7 +179,7 @@ fn tags_come_in_order_and_in_pages() {
             &["v2", "V1", "v10", "latest", "v1"],
         );
         add(store, "shop/untagged", b"code", &[]);
-        store.put_file(&repository("shop/files"), b"x").unwrap();
+        put_file(store, &repository("shop/files"), b"x");
         let image = add(store, "many", b"code", &["t0000"]).1;
         // At once, as storing each safely takes a while.
         let tags =
@@ -257,9 +257,10 @@ fn a_stranger_learns_nothing() {
             format!("/v2/shop/resize/manifests/{}", image.as_ref().unwrap()),
             "/v2/shop/none/tags/list".into(),
             "/v2/a/b/c/d".into(),
+            "/v2/shop/resize/blobs/uploads/".into(),
             "/x".into(),
         ] {
-            for method in ["GET", "HEAD", "PUT"] {
+            for method in ["GET", "HEAD", "PUT", "POST", "PATCH", "DELETE"] {
                 let got = shed.send(method, &path, &headers);
                 assert_eq!(got.status, 401, "{method} {path} {headers}");
                 let how = got.header("www-authenticate");
@@ -295,6 +296,8 @@ fn addresses_that_name_nothing_are_refused() {
         ("/v2/shop/resize", 404, "UNSUPPORTED"),
         ("/v2/manifests/v1", 404, "UNSUPPORTED"),
         ("/v2/shop/resize/files/v1", 404, "UNSUPPORTED"),
+        ("/v2/shop/resize/uploads/1", 404, "UNSUPPORTED"),
+        ("/v2/shop/resize/referrers/v1", 400, "DIGEST_INVALID"),
         ("/v2/shop/resize/tags/v1", 404, "UNSUPPORTED"),
         ("/v2/a/b/c/manifests/v1", 400, "NAME_INVALID"),
         ("/v2/../resize/manifests/v1", 400, "NAME_INVALID"),
@@ -325,9 +328,17 @@ fn addresses_that_name_nothing_are_refused() {
     }
     assert_eq!(shed.get("/v2/tags/list/tags/list").status, 200);
     assert_eq!(shed.get("/v2/tags/list/manifests/list").status, 200);
-    for method in ["PUT", "POST", "PATCH", "DELETE"] {
-        let got = shed.send(method, "/v2/shop/resize/manifests/v1", "");
-        assert_eq!((got.status, got.header("allow")), (405, Some("GET, HEAD")));
+    let upload = format!("/v2/shop/resize/blobs/uploads/{}", "0".repeat(32));
+    for (method, path, allow) in [
+        ("POST", "/v2/", "GET, HEAD"),
+        ("DELETE", "/v2/shop/resize/manifests/v1", "GET, HEAD, PUT"),
+        ("PUT", "/v2/shop/resize/tags/list", "GET, HEAD"),
+        ("GET", "/v2/shop/resize/blobs/uploads/", "POST"),
+        ("GET", "/v2/shop/resize/blobs/uploads", "POST"),
+        ("POST", &upload, "GET, PATCH, PUT, DELETE"),
+    ] {
+        let got = shed.send(method, path, "");
+        assert_eq!((got.status, got.header("allow")), (405, Some(allow)));
     }
     assert_eq!(shed.log().matches("error").count(), 0, "{}", shed.log());
 }
@@ -434,7 +445,7 @@ fn many_tenants_can_be_used_at_once() {
     let shed = Shed::new("", |store| {
         for tenant in 0..150 {
             let name = format!("t{tenant}/a");
-            digest = Some(store.put_file(&repository(&name), b"x").unwrap());
+            digest = Some(put_file(store, &repository(&name), b"x"));
         }
     });
     let digest = digest.unwrap();

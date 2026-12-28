@@ -3,35 +3,48 @@
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE,
-    LINK, RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    LINK, LOCATION, RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Incoming;
 use serde_json::json;
-use telegraph::server::{answer, operate, same_token, serve, with};
+use telegraph::server::{answer, operate, same_token, serve};
 use telegraph::trace::{Context, Kind as SpanKind, Tracer};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
 
 use crate::config::Config;
+use crate::image::Image;
 use crate::metrics::Metrics;
-use crate::name::{Digest, Reference, Repository};
+use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
 use crate::send::Sending;
 use crate::store::{Found, Store};
+use crate::upload::{Trouble, Upload};
 
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 128;
 const API: &str = "/v2/";
 /// The most tags in one answer. The rest is behind its `Link`.
 const PAGE: usize = 1000;
+/// The most bytes of an image, and about the most of a list of them.
+const MAX_IMAGE: usize = 4 * 1024 * 1024;
+/// How long a client may send nothing in the middle of a request.
+const SILENCE: Duration = Duration::from_secs(30);
+const LIST: &str = "application/vnd.oci.image.index.v1+json";
 const DIGEST: HeaderName = HeaderName::from_static("docker-content-digest");
 /// Older versions of Docker look for it.
 const VERSION: HeaderName = HeaderName::from_static("docker-distribution-api-version");
+const OCI_FILTERS: HeaderName = HeaderName::from_static("oci-filters-applied");
+const OCI_SUBJECT: HeaderName = HeaderName::from_static("oci-subject");
+const OCI_TAG: HeaderName = HeaderName::from_static("oci-tag");
 
 pub struct Server {
     listener: TcpListener,
@@ -53,13 +66,72 @@ type Answer = Response<Either<Full<Bytes>, Sending>>;
 enum Target {
     /// Asked for to see whether this is a registry, and whether the password is right.
     Api,
-    File(Repository, Digest),
-    Image(Repository, Reference),
-    Tags(Repository),
+    File(Digest),
+    Image(Reference),
+    Tags,
+    /// Where uploads begin.
+    Uploads,
+    Upload(String),
+    /// The images about this one.
+    Referrers(Digest),
+}
+
+impl Target {
+    fn methods(&self) -> &'static str {
+        match self {
+            Self::Api | Self::File(_) | Self::Tags | Self::Referrers(_) => "GET, HEAD",
+            Self::Image(_) => "GET, HEAD, PUT",
+            Self::Uploads => "POST",
+            Self::Upload(_) => "GET, PATCH, PUT, DELETE",
+        }
+    }
+}
+
+/// A request, without its body.
+struct Asked<'a> {
+    shared: &'a Arc<Shared>,
+    head: &'a http::request::Parts,
+    repository: Repository,
+    /// The start of the repository's addresses, as the client writes it: with the tenant `default` or
+    /// without.
+    base: String,
+    /// What follows the `?`.
+    query: Vec<(String, String)>,
 }
 
 /// Why something is refused, in the words of the standard.
-struct Refusal(StatusCode, &'static str, String);
+struct Refusal {
+    status: StatusCode,
+    code: &'static str,
+    text: String,
+    headers: Vec<(HeaderName, String)>,
+}
+
+/// The body of a request, for a thread that may wait.
+struct Arriving {
+    body: Incoming,
+    runtime: Handle,
+}
+
+impl Arriving {
+    /// The next bytes, or `None` at the end.
+    fn next(&mut self) -> Result<Option<Bytes>, Refusal> {
+        let body = &mut self.body;
+        loop {
+            let frame = async { timeout(SILENCE, body.frame()).await };
+            let problem = match self.runtime.block_on(frame) {
+                Ok(None) => return Ok(None),
+                Ok(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(_) => continue,
+                },
+                Ok(Some(Err(_))) => (StatusCode::BAD_REQUEST, "the request broke off"),
+                Err(_) => (StatusCode::REQUEST_TIMEOUT, "nothing arrived for too long"),
+            };
+            return Err(refuse(problem.0, "BLOB_UPLOAD_INVALID", problem.1));
+        }
+    }
+}
 
 impl Server {
     pub async fn bind(config: &Config, store: Store, tracer: Tracer) -> io::Result<Self> {
@@ -101,12 +173,13 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
         .start_span("request", SpanKind::Server, parent);
     let work = {
         let shared = shared.clone();
-        let (head, _) = request.into_parts();
-        // The database and the files are read here.
-        tokio::task::spawn_blocking(move || handle(&shared, &head))
+        let (head, body) = request.into_parts();
+        let runtime = Handle::current();
+        // The database and the files are used here.
+        tokio::task::spawn_blocking(move || handle(&shared, &head, Arriving { body, runtime }))
     };
     let answer = work.await.unwrap_or_else(|problem| {
-        Err(failed(&problem.to_string())) // It panicked.
+        Err(failed(problem.to_string())) // It panicked.
     });
     let mut answer = answer.unwrap_or_else(|refusal| refusal.answer());
     let registry = HeaderValue::from_static("registry/2.0");
@@ -124,101 +197,384 @@ async fn respond(shared: &Arc<Shared>, request: Request<Incoming>) -> Answer {
     answer
 }
 
-fn handle(shared: &Arc<Shared>, head: &http::request::Parts) -> Result<Answer, Refusal> {
+fn handle(
+    shared: &Arc<Shared>,
+    head: &http::request::Parts,
+    body: Arriving,
+) -> Result<Answer, Refusal> {
     // Before anything else, so that a stranger learns nothing of what there is.
     if let Some(password) = &shared.password {
         if !knows(&head.headers, password) {
-            let text = "the password is missing or wrong".into();
-            return Err(Refusal(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", text));
+            let text = "the password is missing or wrong";
+            let how = "Basic realm=\"goodshed\"".into();
+            return Err(
+                refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", text).with(WWW_AUTHENTICATE, how)
+            );
         }
     }
-    let target = target(head.uri.path())?;
-    if !matches!(head.method, Method::GET | Method::HEAD) {
-        let text = "goodshed can only be read so far".into();
-        return Err(Refusal(StatusCode::METHOD_NOT_ALLOWED, "UNSUPPORTED", text));
+    let (name, target) = target(head.uri.path())?;
+    let methods = target.methods();
+    if !methods.split(", ").any(|one| head.method == one) {
+        let text = format!("only {methods} can be used here");
+        return Err(refuse(StatusCode::METHOD_NOT_ALLOWED, "UNSUPPORTED", &text)
+            .with(ALLOW, methods.into()));
     }
-    let store = &shared.store;
-    let broken = |problem: String| failed(&problem);
-    match target {
-        Target::Api => Ok(json_answer(&json!({}))),
-        Target::Tags(repository) => {
-            let page = Page::parse(head.uri.query())?;
-            // One more, to see whether there are more.
-            let tags = store.tags(&repository, page.count + 1, page.last);
-            let Some(mut tags) = tags.map_err(broken)? else {
-                return Err(unknown("NAME_UNKNOWN", "repository"));
-            };
-            let more = tags.len() > page.count && page.count > 0;
-            tags.truncate(page.count);
-            // As the client writes it, with the tenant `default` or without.
-            let path = head.uri.path();
-            let name = path.trim_start_matches(API).trim_end_matches("/tags/list");
-            let mut answer = json_answer(&json!({ "name": name, "tags": tags }));
-            if let (true, Some(last)) = (more, tags.last()) {
-                let link = format!("<{path}?n={}&last={last}>; rel=\"next\"", page.count);
-                let link = HeaderValue::from_str(&link).expect("checked parts of an address");
-                answer.headers_mut().insert(LINK, link);
-            }
-            Ok(answer)
-        }
-        Target::File(repository, digest) => {
-            let found = store.file(&repository, &digest).map_err(broken)?;
-            let found = found.ok_or_else(|| unknown("BLOB_UNKNOWN", "file"))?;
-            send(shared, head, &repository, found, "application/octet-stream")
-        }
-        Target::Image(repository, reference) => {
-            let found = store.image(&repository, &reference).map_err(broken)?;
-            let found = found.ok_or_else(|| unknown("MANIFEST_UNKNOWN", "image"));
-            let (found, media_type) = found?;
-            if head.method == Method::GET {
-                shared.metrics.pulled(repository.tenant());
-            }
-            send(shared, head, &repository, found, &media_type)
-        }
+    if target == Target::Api {
+        return Ok(json_answer(&json!({})));
+    }
+    let asked = Asked {
+        shared,
+        head,
+        repository: name
+            .parse()
+            .map_err(|text| refuse(StatusCode::BAD_REQUEST, "NAME_INVALID", text))?,
+        base: format!("{API}{name}"),
+        query: query(head.uri.query().unwrap_or("")),
+    };
+    match (target, &head.method) {
+        (Target::Api, _) => unreachable!("answered above"),
+        (Target::Tags, _) => asked.tags(),
+        (Target::Referrers(subject), _) => asked.referrers(&subject),
+        (Target::File(digest), _) => asked.file(&digest),
+        (Target::Image(reference), &Method::PUT) => asked.push_image(&reference, body),
+        (Target::Image(reference), _) => asked.image(&reference),
+        (Target::Uploads, _) => asked.begin(body),
+        (Target::Upload(id), &Method::GET) => asked.progress(&id),
+        (Target::Upload(id), &Method::DELETE) => asked.cancel(&id),
+        (Target::Upload(id), &Method::PATCH) => asked.go_on(&id, body),
+        (Target::Upload(id), _) => asked.finish(&id, body),
     }
 }
 
-/// Sends a file, or the part that is asked for.
-fn send(
-    shared: &Arc<Shared>,
-    head: &http::request::Parts,
-    repository: &Repository,
-    found: Found,
-    media_type: &str,
-) -> Result<Answer, Refusal> {
-    let size = found.size;
-    let mut headers = HeaderMap::new();
-    let value =
-        |text: &str| HeaderValue::from_str(text).map_err(|problem| failed(&problem.to_string()));
-    headers.insert(CONTENT_TYPE, value(media_type)?);
-    headers.insert(DIGEST, value(&found.digest.to_string())?);
-    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    // A browser must not guess that this is a page.
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    let (status, start, length) = match range(&head.headers, size) {
-        Part::Whole => (StatusCode::OK, 0, size),
-        Part::Some(first, last) => {
-            headers.insert(
-                CONTENT_RANGE,
-                value(&format!("bytes {first}-{last}/{size}"))?,
-            );
-            (StatusCode::PARTIAL_CONTENT, first, last - first + 1)
+impl Asked<'_> {
+    /// What the query says about `name`.
+    fn says(&self, name: &str) -> Option<&str> {
+        let mut query = self.query.iter();
+        query.find_map(|(key, value)| (key == name).then_some(value.as_str()))
+    }
+
+    fn header(&self, name: &HeaderName) -> Option<&str> {
+        self.head.headers.get(name)?.to_str().ok()
+    }
+
+    fn tags(&self) -> Result<Answer, Refusal> {
+        let count = self.says("n").map(str::parse::<usize>).transpose();
+        let count = count.map_err(|_| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "UNSUPPORTED",
+                "`n` is not a number",
+            )
+        })?;
+        let count = count.unwrap_or(PAGE).min(PAGE);
+        let last = self.says("last").unwrap_or("");
+        // One more, to see whether there are more.
+        let tags = self.shared.store.tags(&self.repository, count + 1, last);
+        let Some(mut tags) = tags.map_err(failed)? else {
+            return Err(unknown("NAME_UNKNOWN", "repository"));
+        };
+        let more = tags.len() > count && count > 0;
+        tags.truncate(count);
+        let base = &self.base;
+        let name = base.trim_start_matches(API);
+        let answer = json_answer(&json!({ "name": name, "tags": tags }));
+        Ok(match tags.last() {
+            Some(last) if more => {
+                let next = format!("<{base}/tags/list?n={count}&last={last}>; rel=\"next\"");
+                with(answer, &LINK, &next)
+            }
+            _ => answer,
+        })
+    }
+
+    fn referrers(&self, subject: &Digest) -> Result<Answer, Refusal> {
+        let kind = self.says("artifactType");
+        let last = self.says("last").unwrap_or("");
+        let store = &self.shared.store;
+        let found = store.referrers(&self.repository, subject, kind, last, MAX_IMAGE);
+        let (found, more) = found.map_err(failed)?;
+        // They are stored as JSON.
+        let all = found.join(",");
+        let all = format!("{{\"schemaVersion\":2,\"mediaType\":\"{LIST}\",\"manifests\":[{all}]}}");
+        let mut answer = with(
+            answer(StatusCode::OK, &all).map(Either::Left),
+            &CONTENT_TYPE,
+            LIST,
+        );
+        if let Some(last) = more {
+            let base = &self.base;
+            let kind = kind.map(|kind| format!("&artifactType={}", encode(kind)));
+            let kind = kind.unwrap_or_default();
+            let next = format!("<{base}/referrers/{subject}?last={last}{kind}>; rel=\"next\"");
+            answer = with(answer, &LINK, &next);
         }
-        Part::Outside => {
-            headers.insert(CONTENT_RANGE, value(&format!("bytes */{size}"))?);
-            (StatusCode::RANGE_NOT_SATISFIABLE, 0, 0)
+        if kind.is_some() {
+            answer = with(answer, &OCI_FILTERS, "artifactType");
         }
-    };
-    headers.insert(CONTENT_LENGTH, length.into());
-    let (counted, tenant) = (shared.clone(), repository.tenant().to_string());
-    let sent = move |bytes| counted.metrics.sent(&tenant, bytes);
-    let sending = Sending::new(found.file, start, length, sent);
-    let sending = sending.map_err(|problem| failed(&problem.to_string()))?;
-    // Nothing is read for `HEAD`, as hyper leaves the body out.
-    let mut answer = Response::new(Either::Right(sending));
-    *answer.status_mut() = status;
-    *answer.headers_mut() = headers;
-    Ok(answer)
+        Ok(answer)
+    }
+
+    fn file(&self, digest: &Digest) -> Result<Answer, Refusal> {
+        let found = self.shared.store.file(&self.repository, digest);
+        let found = found.map_err(failed)?;
+        let found = found.ok_or_else(|| unknown("BLOB_UNKNOWN", "file"))?;
+        self.send(found, "application/octet-stream")
+    }
+
+    fn image(&self, reference: &Reference) -> Result<Answer, Refusal> {
+        let found = self.shared.store.image(&self.repository, reference);
+        let found = found.map_err(failed)?;
+        let (found, media_type) = found.ok_or_else(|| unknown("MANIFEST_UNKNOWN", "image"))?;
+        if self.head.method == Method::GET {
+            self.shared.metrics.pulled(self.repository.tenant());
+        }
+        self.send(found, &media_type)
+    }
+
+    /// Begins an upload. If the client says the digest, the whole file is in this request, or in another
+    /// repository.
+    fn begin(&self, mut body: Arriving) -> Result<Answer, Refusal> {
+        let store = &self.shared.store;
+        if let (Some(file), Some(from)) = (self.says("mount"), self.says("from")) {
+            // Whatever is wrong with these, the client can upload the file.
+            if let (Ok(file), Ok(from)) = (file.parse(), from.parse()) {
+                let mounted = store.mount(&self.repository, &from, &file);
+                if mounted.map_err(failed)? {
+                    return Ok(self.stored("blobs", &file));
+                }
+            }
+        }
+        let invalid = |text| refuse(StatusCode::BAD_REQUEST, "DIGEST_INVALID", text);
+        let digest = self.says("digest").map(str::parse::<Digest>).transpose();
+        let digest = digest.map_err(invalid)?;
+        let algorithm = self.says("digest-algorithm").map(str::parse).transpose();
+        let algorithm = algorithm.map_err(invalid)?.unwrap_or(Algorithm::Sha256);
+        let algorithm = digest.as_ref().map_or(algorithm, Digest::algorithm);
+        let (id, mut upload) = store.begin(&self.repository, algorithm).map_err(failed)?;
+        let Some(digest) = digest else {
+            return Ok(self.state(StatusCode::ACCEPTED, &id, 0));
+        };
+        if let Err(refusal) = self.receive(&id, &mut upload, &mut body) {
+            // The client does not know what it is called, and cannot go on.
+            upload
+                .discard()
+                .map_err(|problem| failed(problem.to_string()))?;
+            return Err(refusal);
+        }
+        self.keep(upload, &digest)
+    }
+
+    fn progress(&self, id: &str) -> Result<Answer, Refusal> {
+        let size = self.shared.store.progress(&self.repository, id);
+        let size = size.map_err(failed)?;
+        let size = size.ok_or_else(|| unknown("BLOB_UPLOAD_UNKNOWN", "upload"))?;
+        Ok(self.state(StatusCode::NO_CONTENT, id, size))
+    }
+
+    fn cancel(&self, id: &str) -> Result<Answer, Refusal> {
+        let discarded = self.resume(id)?.discard();
+        discarded.map_err(|problem| failed(problem.to_string()))?;
+        Ok(empty(StatusCode::NO_CONTENT))
+    }
+
+    fn go_on(&self, id: &str, mut body: Arriving) -> Result<Answer, Refusal> {
+        let mut upload = self.resume(id)?;
+        self.receive(id, &mut upload, &mut body)?;
+        Ok(self.state(StatusCode::ACCEPTED, id, upload.size()))
+    }
+
+    fn finish(&self, id: &str, mut body: Arriving) -> Result<Answer, Refusal> {
+        let digest = self.says("digest").unwrap_or("").parse();
+        let digest =
+            digest.map_err(|text| refuse(StatusCode::BAD_REQUEST, "DIGEST_INVALID", text))?;
+        let mut upload = self.resume(id)?;
+        self.receive(id, &mut upload, &mut body)?;
+        self.keep(upload, &digest)
+    }
+
+    fn resume(&self, id: &str) -> Result<Upload, Refusal> {
+        let upload = self.shared.store.resume(&self.repository, id);
+        upload.map_err(|trouble| match trouble {
+            Trouble::Unknown => unknown("BLOB_UPLOAD_UNKNOWN", "upload"),
+            Trouble::Busy => {
+                let text = "another request still adds to this upload";
+                refuse(StatusCode::CONFLICT, "BLOB_UPLOAD_INVALID", text)
+            }
+            Trouble::Failed(problem) => failed(problem.to_string()),
+        })
+    }
+
+    /// Adds what the client sends to an upload.
+    fn receive(&self, id: &str, upload: &mut Upload, body: &mut Arriving) -> Result<(), Refusal> {
+        if let Some(range) = self.head.headers.get(CONTENT_RANGE) {
+            let wrong = |text| refuse(StatusCode::BAD_REQUEST, "SIZE_INVALID", text);
+            let range = range.to_str().ok().and_then(|range| {
+                let (first, last) = range.split_once('-')?;
+                let (first, last) = (first.parse::<u64>().ok()?, last.parse::<u64>().ok()?);
+                Some((first, last.checked_sub(first)?.checked_add(1)?))
+            });
+            let (first, length) =
+                range.ok_or_else(|| wrong("Content-Range is not like 0-99 here"))?;
+            if first != upload.size() {
+                let text = format!("the upload goes on at byte {}", upload.size());
+                let status = StatusCode::RANGE_NOT_SATISFIABLE;
+                let refusal = refuse(status, "BLOB_UPLOAD_INVALID", &text);
+                let there = self.place(id, upload.size());
+                return Err(there
+                    .into_iter()
+                    .fold(refusal, |refusal, (name, value)| refusal.with(name, value)));
+            }
+            let sent = self.header(&CONTENT_LENGTH);
+            if sent.is_some_and(|sent| sent.parse() != Ok(length)) {
+                return Err(wrong("Content-Range and Content-Length do not agree"));
+            }
+        }
+        let before = upload.size();
+        let result = loop {
+            match body.next() {
+                Ok(Some(bytes)) => {
+                    if let Err(problem) = upload.add(&bytes) {
+                        break Err(failed(problem.to_string()));
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(refusal) => break Err(refusal),
+            }
+        };
+        let received = upload.size() - before;
+        let metrics = &self.shared.metrics;
+        metrics.received(self.repository.tenant(), received);
+        result
+    }
+
+    fn keep(&self, upload: Upload, digest: &Digest) -> Result<Answer, Refusal> {
+        let kept = self.shared.store.finish(&self.repository, upload, digest);
+        if kept.map_err(failed)? {
+            return Ok(self.stored("blobs", digest));
+        }
+        let text = "what arrived has another digest";
+        Err(refuse(StatusCode::BAD_REQUEST, "DIGEST_INVALID", text))
+    }
+
+    fn push_image(&self, reference: &Reference, mut body: Arriving) -> Result<Answer, Refusal> {
+        let mut content = Vec::new();
+        while let Some(bytes) = body.next()? {
+            if content.len() + bytes.len() > MAX_IMAGE {
+                let text = format!("an image has at most {MAX_IMAGE} bytes, without its files");
+                return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "SIZE_INVALID", &text));
+            }
+            content.extend_from_slice(&bytes);
+        }
+        let tenant = self.repository.tenant();
+        self.shared.metrics.received(tenant, content.len() as u64);
+        let invalid = |text: &str| refuse(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", text);
+        let more = self.query.iter().filter(|(name, _)| name == "tag");
+        let more: Result<Vec<Tag>, _> = more.map(|(_, tag)| tag.parse()).collect();
+        let more = more.map_err(invalid)?;
+        let mut tags = more.clone();
+        let digest = match reference {
+            Reference::Digest(said) => {
+                let digest = Digest::of(said.algorithm(), &content);
+                if digest != *said {
+                    let text = "what arrived has another digest";
+                    return Err(refuse(StatusCode::BAD_REQUEST, "DIGEST_INVALID", text));
+                }
+                digest
+            }
+            Reference::Tag(tag) => {
+                tags.push(tag.clone());
+                Digest::of(Algorithm::Sha256, &content)
+            }
+        };
+        let image = Image::parse(self.header(&CONTENT_TYPE), &content);
+        let image = image.map_err(|text| invalid(&text))?;
+        let store = &self.shared.store;
+        let missing = store.put_image(&self.repository, &digest, &image, &content, &tags);
+        let missing = missing.map_err(failed)?;
+        if let Some(one) = missing.first() {
+            let count = missing.len();
+            let text =
+                format!("{one} is not in this repository, and {count} in all; upload them first");
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "MANIFEST_BLOB_UNKNOWN",
+                &text,
+            ));
+        }
+        self.shared.metrics.pushed(tenant);
+        let tags: Vec<_> = tags.iter().map(Tag::as_str).collect();
+        eprintln!("pushed {}@{digest} as {tags:?}", self.repository);
+        let mut answer = self.stored("manifests", &digest);
+        if let Some(subject) = &image.subject {
+            answer = with(answer, &OCI_SUBJECT, &subject.to_string());
+        }
+        if !more.is_empty() {
+            let more: Vec<_> = more.iter().map(Tag::as_str).collect();
+            answer = with(answer, &OCI_TAG, &more.join(", "));
+        }
+        Ok(answer)
+    }
+
+    /// Says that a file or an image is there, and where.
+    fn stored(&self, kind: &str, digest: &Digest) -> Answer {
+        let location = format!("{}/{kind}/{digest}", self.base);
+        let answer = with(empty(StatusCode::CREATED), &LOCATION, &location);
+        with(answer, &DIGEST, &digest.to_string())
+    }
+
+    /// Says how far an upload is.
+    fn state(&self, status: StatusCode, id: &str, size: u64) -> Answer {
+        let there = self.place(id, size);
+        there
+            .into_iter()
+            .fold(empty(status), |answer, (name, value)| {
+                with(answer, &name, &value)
+            })
+    }
+
+    fn place(&self, id: &str, size: u64) -> [(HeaderName, String); 2] {
+        let location = format!("{}/blobs/uploads/{id}", self.base);
+        // There is no way to say that nothing is there. Other registries send this too.
+        let range = format!("0-{}", size.saturating_sub(1));
+        [(LOCATION, location), (RANGE, range)]
+    }
+
+    /// Sends a file, or the part that is asked for.
+    fn send(&self, found: Found, media_type: &str) -> Result<Answer, Refusal> {
+        let size = found.size;
+        let mut headers = HeaderMap::new();
+        let value =
+            |text: &str| HeaderValue::from_str(text).map_err(|problem| failed(problem.to_string()));
+        headers.insert(CONTENT_TYPE, value(media_type)?);
+        headers.insert(DIGEST, value(&found.digest.to_string())?);
+        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        // A browser must not guess that this is a page.
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        let (status, start, length) = match range(&self.head.headers, size) {
+            Part::Whole => (StatusCode::OK, 0, size),
+            Part::Some(first, last) => {
+                headers.insert(
+                    CONTENT_RANGE,
+                    value(&format!("bytes {first}-{last}/{size}"))?,
+                );
+                (StatusCode::PARTIAL_CONTENT, first, last - first + 1)
+            }
+            Part::Outside => {
+                headers.insert(CONTENT_RANGE, value(&format!("bytes */{size}"))?);
+                (StatusCode::RANGE_NOT_SATISFIABLE, 0, 0)
+            }
+        };
+        headers.insert(CONTENT_LENGTH, length.into());
+        let (counted, tenant) = (self.shared.clone(), self.repository.tenant().to_string());
+        let sent = move |bytes| counted.metrics.sent(&tenant, bytes);
+        let sending = Sending::new(found.file, start, length, sent);
+        let sending = sending.map_err(|problem| failed(problem.to_string()))?;
+        // Nothing is read for `HEAD`, as hyper leaves the body out.
+        let mut answer = Response::new(Either::Right(sending));
+        *answer.status_mut() = status;
+        *answer.headers_mut() = headers;
+        Ok(answer)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -257,64 +613,80 @@ fn range(headers: &HeaderMap, size: u64) -> Part {
     }
 }
 
-fn target(path: &str) -> Result<Target, Refusal> {
+/// The name of a repository, still to be checked, and what is asked for in it.
+fn target(path: &str) -> Result<(&str, Target), Refusal> {
     let nothing = || {
-        let text = "there is nothing at this address".into();
-        Refusal(StatusCode::NOT_FOUND, "UNSUPPORTED", text)
+        let text = "there is nothing at this address";
+        refuse(StatusCode::NOT_FOUND, "UNSUPPORTED", text)
     };
-    let wrong = |code| move |text: &str| Refusal(StatusCode::BAD_REQUEST, code, text.into());
+    let wrong = |code| move |text| refuse(StatusCode::BAD_REQUEST, code, text);
     let rest = match path {
         "/v2" => "",
         _ => path.strip_prefix(API).ok_or_else(nothing)?,
     };
     if rest.is_empty() {
-        return Ok(Target::Api);
+        return Ok(("", Target::Api));
     }
     // From the end, as a repository can be called `tags` too.
     let mut parts = rest.rsplitn(3, '/');
     let (Some(last), Some(kind), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(nothing());
     };
-    if !matches!((kind, last), ("blobs" | "manifests", _) | ("tags", "list")) {
-        return Err(nothing());
-    }
-    let repository: Repository = name.parse().map_err(wrong("NAME_INVALID"))?;
     // Some clients write the `:` of a digest like this.
     let last = last.replace("%3A", ":").replace("%3a", ":");
-    Ok(match kind {
-        "blobs" => Target::File(repository, last.parse().map_err(wrong("DIGEST_INVALID"))?),
-        "manifests" => Target::Image(repository, last.parse().map_err(wrong("MANIFEST_INVALID"))?),
-        _ => Target::Tags(repository),
-    })
-}
-
-/// Which tags are asked for, as `?n=10&last=v2`.
-struct Page<'a> {
-    count: usize,
-    last: &'a str,
-}
-
-impl<'a> Page<'a> {
-    fn parse(query: Option<&'a str>) -> Result<Self, Refusal> {
-        let mut page = Self {
-            count: PAGE,
-            last: "",
-        };
-        for part in query.unwrap_or("").split('&') {
-            match part.split_once('=') {
-                Some(("n", count)) => {
-                    let count: usize = count.parse().map_err(|_| {
-                        let text = "`n` is not a number".into();
-                        Refusal(StatusCode::BAD_REQUEST, "UNSUPPORTED", text)
-                    })?;
-                    page.count = count.min(PAGE);
-                }
-                Some(("last", last)) => page.last = last,
-                _ => {}
-            }
+    let invalid = wrong("DIGEST_INVALID");
+    let target = match kind {
+        "blobs" if last == "uploads" => Target::Uploads,
+        "blobs" => Target::File(last.parse().map_err(invalid)?),
+        "manifests" => Target::Image(last.parse().map_err(wrong("MANIFEST_INVALID"))?),
+        "referrers" => Target::Referrers(last.parse().map_err(invalid)?),
+        "tags" if last == "list" => Target::Tags,
+        "uploads" => {
+            let name = name.strip_suffix("/blobs").ok_or_else(nothing)?;
+            let target = if last.is_empty() {
+                Target::Uploads
+            } else {
+                Target::Upload(last)
+            };
+            return Ok((name, target));
         }
-        Ok(page)
+        _ => return Err(nothing()),
+    };
+    Ok((name, target))
+}
+
+/// The parts of a query, such as `n=10&last=v2`. A `+` stays one, as nothing here has a space.
+fn query(text: &str) -> Vec<(String, String)> {
+    let parts = text.split('&').filter_map(|part| part.split_once('='));
+    parts
+        .map(|(name, value)| (decode(name), decode(value)))
+        .collect()
+}
+
+/// Turns `%2F` into `/`, and so on. What is not written like that stays as it is.
+fn decode(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, more @ ..] = rest {
+        let code = more
+            .get(..2)
+            .filter(|two| *first == b'%' && two.iter().all(u8::is_ascii_hexdigit));
+        let code = code.and_then(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok());
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &more[2..] } else { more };
     }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn encode(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    text.bytes().fold(String::new(), |all, b| {
+        if plain(b) {
+            all + &char::from(b).to_string()
+        } else {
+            all + &format!("%{b:02X}")
+        }
+    })
 }
 
 /// Whether a caller has the password. The name that comes with it does not matter.
@@ -329,42 +701,56 @@ fn knows(headers: &HeaderMap, password: &str) -> bool {
     given.is_some_and(|given| same_token(&given, password))
 }
 
+fn refuse(status: StatusCode, code: &'static str, text: &str) -> Refusal {
+    Refusal {
+        status,
+        code,
+        text: text.into(),
+        headers: Vec::new(),
+    }
+}
+
 fn unknown(code: &'static str, what: &str) -> Refusal {
-    Refusal(
+    refuse(
         StatusCode::NOT_FOUND,
         code,
-        format!("there is no such {what}"),
+        &format!("there is no such {what}"),
     )
 }
 
 /// The reason is for the log, not for the caller.
-fn failed(problem: &str) -> Refusal {
+fn failed(problem: String) -> Refusal {
     eprintln!("error: {problem}");
-    Refusal(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "UNKNOWN",
-        "it failed".into(),
-    )
+    refuse(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "it failed")
 }
 
 impl Refusal {
+    fn with(mut self, name: HeaderName, value: String) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
     fn answer(self) -> Answer {
-        let Self(status, code, message) = self;
-        let mut answer = json_answer(&json!({ "errors": [{ "code": code, "message": message }] }));
-        *answer.status_mut() = status;
-        let headers = answer.headers_mut();
-        if status == StatusCode::UNAUTHORIZED {
-            let how = HeaderValue::from_static("Basic realm=\"goodshed\"");
-            headers.insert(WWW_AUTHENTICATE, how);
-        }
-        if status == StatusCode::METHOD_NOT_ALLOWED {
-            headers.insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-        }
-        answer
+        let error = json!({ "code": self.code, "message": self.text });
+        let mut answer = json_answer(&json!({ "errors": [error] }));
+        *answer.status_mut() = self.status;
+        let headers = self.headers.iter();
+        headers.fold(answer, |answer, (name, value)| with(answer, name, value))
     }
 }
 
+fn empty(status: StatusCode) -> Answer {
+    answer(status, "").map(Either::Left)
+}
+
 fn json_answer(value: &serde_json::Value) -> Answer {
-    let answer = answer(StatusCode::OK, &value.to_string());
-    with(answer, CONTENT_TYPE, "application/json").map(Either::Left)
+    let answer = answer(StatusCode::OK, &value.to_string()).map(Either::Left);
+    with(answer, &CONTENT_TYPE, "application/json")
+}
+
+/// `value` is made of parts that were checked, so it can be a header.
+fn with(mut answer: Answer, name: &HeaderName, value: &str) -> Answer {
+    let value = HeaderValue::from_str(value).expect("checked parts");
+    answer.headers_mut().insert(name, value);
+    answer
 }

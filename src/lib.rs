@@ -2,8 +2,10 @@
 //! [design](https://marshalyard.github.io/docs/design/goodshed.html) says why it is as it is.
 
 pub mod config;
+pub mod image;
 pub mod metrics;
 pub mod name;
 pub mod send;
 pub mod server;
 pub mod store;
+pub mod upload;

@@ -15,6 +15,8 @@ struct Counts {
     /// By tenant. Only those that have something are counted, as anyone can make names up.
     pulls: BTreeMap<String, u64>,
     sent: BTreeMap<String, u64>,
+    pushes: BTreeMap<String, u64>,
+    received: BTreeMap<String, u64>,
 }
 
 impl Metrics {
@@ -31,6 +33,15 @@ impl Metrics {
         *self.counts().sent.entry(tenant.into()).or_default() += bytes;
     }
 
+    /// An image of `tenant` was stored.
+    pub fn pushed(&self, tenant: &str) {
+        *self.counts().pushes.entry(tenant.into()).or_default() += 1;
+    }
+
+    pub fn received(&self, tenant: &str, bytes: u64) {
+        *self.counts().received.entry(tenant.into()).or_default() += bytes;
+    }
+
     fn counts(&self) -> MutexGuard<'_, Counts> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -44,19 +55,26 @@ impl Metrics {
         for (status, count) in &counts.requests {
             text.sample(name, &format!("status=\"{status}\""), count);
         }
-        let name = "goodshed_pulls_total";
-        text.head(name, "counter", "Images given out, by tenant.");
-        for (tenant, count) in &counts.pulls {
-            text.sample(name, &format!("tenant=\"{tenant}\""), count);
-        }
-        let name = "goodshed_sent_bytes_total";
-        text.head(
-            name,
-            "counter",
-            "Bytes of files and images sent, by tenant.",
-        );
-        for (tenant, bytes) in &counts.sent {
-            text.sample(name, &format!("tenant=\"{tenant}\""), bytes);
+        let tenants = [
+            ("pulls", "Images given out, by tenant.", &counts.pulls),
+            (
+                "sent_bytes",
+                "Bytes of files and images sent, by tenant.",
+                &counts.sent,
+            ),
+            ("pushes", "Images stored, by tenant.", &counts.pushes),
+            (
+                "received_bytes",
+                "Bytes of files and images received, by tenant.",
+                &counts.received,
+            ),
+        ];
+        for (name, help, values) in tenants {
+            let name = format!("goodshed_{name}_total");
+            text.head(&name, "counter", help);
+            for (tenant, value) in values {
+                text.sample(&name, &format!("tenant=\"{tenant}\""), value);
+            }
         }
         if let Some((exported, dropped)) = spans {
             let name = "goodshed_spans_total";

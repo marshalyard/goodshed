@@ -4,7 +4,7 @@
 //! goodshed.lock
 //! tenants/shop/goodshed.db
 //! tenants/shop/files/sha256/4b/4b1d…
-//! tenants/shop/uploads/7
+//! tenants/shop/uploads/5e8f….resize
 //! ```
 //!
 //! A file is complete under its name before the database lists it. So a crash can leave a file that
@@ -12,15 +12,17 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use crate::image::Image;
 use crate::name::{Algorithm, Digest, Reference, Repository, Tag};
+use crate::upload::{Trouble, Upload, Uploads};
 
 /// The version of the tables below.
 const VERSION: i64 = 1;
@@ -43,6 +45,24 @@ const TABLES: &str = "
         media_type TEXT NOT NULL,
         PRIMARY KEY (repository, digest)
     ) STRICT, WITHOUT ROWID;
+    -- What an image cannot be used without. Deleting has to know, and will be added later.
+    CREATE TABLE uses (
+        repository TEXT NOT NULL,
+        image TEXT NOT NULL,
+        digest TEXT NOT NULL REFERENCES files,
+        PRIMARY KEY (repository, image, digest),
+        FOREIGN KEY (repository, image) REFERENCES images
+    ) STRICT, WITHOUT ROWID;
+    -- Images that say something about another one, their subject, which may not be there.
+    CREATE TABLE referrers (
+        repository TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        kind TEXT,
+        descriptor TEXT NOT NULL,
+        PRIMARY KEY (repository, subject, digest),
+        FOREIGN KEY (repository, digest) REFERENCES images
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE tags (
         repository TEXT NOT NULL,
         tag TEXT NOT NULL,
@@ -59,8 +79,7 @@ type Database = Arc<Mutex<Connection>>;
 pub struct Store {
     tenants: PathBuf,
     open: Mutex<HashMap<String, Database>>,
-    /// Names the next file that is being written.
-    next: AtomicU64,
+    uploads: Uploads,
     /// Held for as long as this is there.
     _lock: File,
 }
@@ -86,7 +105,7 @@ impl Store {
         Ok(Self {
             tenants,
             open: Mutex::default(),
-            next: AtomicU64::new(0),
+            uploads: Uploads::default(),
             _lock: lock,
         })
     }
@@ -180,73 +199,149 @@ impl Store {
         tags.map(Some).map_err(text)
     }
 
-    /// Adds a file to a repository, which is made if there is none.
-    pub fn put_file(&self, repository: &Repository, content: &[u8]) -> Result<Digest, String> {
-        self.put_file_as(Algorithm::Sha256, repository, content)
-    }
-
-    pub fn put_file_as(
-        &self,
-        algorithm: Algorithm,
-        repository: &Repository,
-        content: &[u8],
-    ) -> Result<Digest, String> {
-        let digest = Digest::of(algorithm, content);
-        self.put(repository, &digest, content, |change| {
-            let held = "INSERT OR IGNORE INTO held VALUES (?, ?)";
-            change.execute(held, params![repository.name(), digest.to_string()])
-        })?;
-        Ok(digest)
-    }
-
-    /// Adds an image to a repository, and points `tag` at it.
-    pub fn put_image(
-        &self,
-        repository: &Repository,
-        media_type: &str,
-        content: &[u8],
-        tag: Option<&Tag>,
-    ) -> Result<Digest, String> {
-        let digest = Digest::of(Algorithm::Sha256, content);
-        self.put(repository, &digest, content, |change| {
-            let (name, digest) = (repository.name(), digest.to_string());
-            let image = "INSERT OR REPLACE INTO images VALUES (?, ?, ?)";
-            change.execute(image, params![name, digest, media_type])?;
-            let Some(tag) = tag else { return Ok(0) };
-            let tagged = "INSERT OR REPLACE INTO tags VALUES (?, ?, ?)";
-            change.execute(tagged, params![name, tag.as_str(), digest])
-        })?;
-        Ok(digest)
-    }
-
-    fn put(
-        &self,
-        repository: &Repository,
-        digest: &Digest,
-        content: &[u8],
-        list: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
-    ) -> Result<(), String> {
-        let db = self.tenant(repository, true)?;
-        let db = db.expect("made if there is none");
-        let path = self.path(repository, digest);
+    /// Starts an upload and says what it is called.
+    pub fn begin(&self, to: &Repository, algorithm: Algorithm) -> Result<(String, Upload), String> {
+        let mut random = [0; 16];
+        let filled = SystemRandom::new().fill(&mut random);
+        filled.map_err(|_| "there are no random numbers")?;
+        let id = format!("{:032x}", u128::from_be_bytes(random));
+        let path = self.unfinished(to, &id).expect("made like one");
         let folder = path.parent().expect("a file is in a folder");
-        let uploads = self.tenants.join(repository.tenant()).join("uploads");
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let unfinished = uploads.join(number.to_string());
-        make_folder(folder)
-            .and_then(|()| make_folder(&uploads))
-            .and_then(|()| write(&unfinished, content))
-            .and_then(|()| fs::rename(&unfinished, &path))
-            .and_then(|()| File::open(folder)?.sync_all())
-            .map_err(|problem| format!("{}: {problem}", path.display()))?;
+        let started = make_folder(folder).map_err(Trouble::Failed);
+        let upload = started.and_then(|()| self.uploads.open(&path, Some(algorithm)));
+        let upload = upload.map_err(|problem| format!("{}: {problem:?}", path.display()))?;
+        Ok((id, upload))
+    }
+
+    /// Goes on with an upload to the same repository.
+    pub fn resume(&self, to: &Repository, id: &str) -> Result<Upload, Trouble> {
+        let path = self.unfinished(to, id).ok_or(Trouble::Unknown)?;
+        self.uploads.open(&path, None)
+    }
+
+    /// How much of an upload is there. `None` if there is no such upload.
+    pub fn progress(&self, to: &Repository, id: &str) -> Result<Option<u64>, String> {
+        let Some(path) = self.unfinished(to, id) else {
+            return Ok(None);
+        };
+        match fs::metadata(&path) {
+            Ok(there) => Ok(Some(there.len())),
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(problem) => Err(format!("{}: {problem}", path.display())),
+        }
+    }
+
+    fn unfinished(&self, to: &Repository, id: &str) -> Option<PathBuf> {
+        let ours = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        let good = id.len() == 32 && id.bytes().all(ours);
+        let folder = self.tenants.join(to.tenant()).join("uploads");
+        good.then(|| folder.join(format!("{id}.{}", to.name())))
+    }
+
+    /// Adds an uploaded file to its repository. If its digest is another, it is thrown away, and this is
+    /// `false`.
+    pub fn finish(
+        &self,
+        to: &Repository,
+        mut upload: Upload,
+        digest: &Digest,
+    ) -> Result<bool, String> {
+        let wrong = |problem: io::Error| format!("{digest}: {problem}");
+        if upload.digest(digest.algorithm()).map_err(wrong)? != *digest {
+            upload.discard().map_err(wrong)?;
+            return Ok(false);
+        }
+        let size = upload.size();
+        self.place(to, upload, digest)?;
+        let db = self.tenant(to, true)?.expect("made if there is none");
         let mut db = lock(&db);
         let change = db.transaction().map_err(text)?;
-        let file = "INSERT OR IGNORE INTO files VALUES (?, ?)";
-        change
-            .execute(file, params![digest.to_string(), content.len()])
-            .and_then(|_| list(&change))
-            .and_then(|_| change.commit())
-            .map_err(text)
+        list(&change, digest, size)
+            .and_then(|()| hold(&change, to, digest))
+            .and_then(|()| change.commit())
+            .map_err(text)?;
+        Ok(true)
+    }
+
+    /// Lets a repository have a file that another one of the same tenant has. `false` if that one does
+    /// not have it, or belongs to another tenant.
+    pub fn mount(&self, to: &Repository, from: &Repository, file: &Digest) -> Result<bool, String> {
+        if to.tenant() != from.tenant() || self.file(from, file)?.is_none() {
+            return Ok(false);
+        }
+        let db = self.tenant(to, true)?.expect("made if there is none");
+        let held = hold(&lock(&db), to, file);
+        held.map(|()| true).map_err(text)
+    }
+
+    /// Adds an image, which is `content`, and points the tags at it. If something that it needs is
+    /// not in the repository, nothing happens, and that is returned.
+    pub fn put_image(
+        &self,
+        to: &Repository,
+        digest: &Digest,
+        image: &Image,
+        content: &[u8],
+        tags: &[Tag],
+    ) -> Result<Vec<Digest>, String> {
+        let db = self.tenant(to, true)?.expect("made if there is none");
+        // Kept until the end, so that nothing which was found is gone by then.
+        let mut db = lock(&db);
+        let change = db.transaction_with_behavior(TransactionBehavior::Immediate);
+        let change = change.map_err(text)?;
+        let missing = missing(&change, to, &image.needs).map_err(text)?;
+        if !missing.is_empty() {
+            return Ok(missing);
+        }
+        let (_, mut upload) = self.begin(to, digest.algorithm())?;
+        let written = upload.add(content);
+        written.map_err(|problem| format!("{digest}: {problem}"))?;
+        self.place(to, upload, digest)?;
+        add(&change, to, digest, image, content.len(), tags)
+            .and_then(|()| change.commit())
+            .map_err(text)?;
+        Ok(missing)
+    }
+
+    /// Descriptors of the images about `subject`, in the order of their digests, from the one after
+    /// `last`. They have about `most` bytes together. Also says after which one to go on, if there are
+    /// more.
+    pub fn referrers(
+        &self,
+        repository: &Repository,
+        subject: &Digest,
+        kind: Option<&str>,
+        last: &str,
+        most: usize,
+    ) -> Result<(Vec<String>, Option<String>), String> {
+        let Some(db) = self.tenant(repository, false)? else {
+            return Ok((Vec::new(), None));
+        };
+        let db = lock(&db);
+        let query = "SELECT digest, descriptor FROM referrers \
+                     WHERE repository = ?1 AND subject = ?2 AND digest > ?3 \
+                     AND (?4 IS NULL OR kind = ?4) ORDER BY digest";
+        let mut query = db.prepare_cached(query).map_err(text)?;
+        let what = params![repository.name(), subject.to_string(), last, kind];
+        let mut rows = query.query(what).map_err(text)?;
+        let (mut found, mut size, mut end) = (Vec::<String>::new(), 0, None);
+        while let Some(row) = rows.next().map_err(text)? {
+            if size >= most {
+                return Ok((found, end));
+            }
+            let descriptor: String = row.get(1).map_err(text)?;
+            size += descriptor.len();
+            found.push(descriptor);
+            end = Some(row.get(0).map_err(text)?);
+        }
+        Ok((found, None))
+    }
+
+    fn place(&self, to: &Repository, upload: Upload, digest: &Digest) -> Result<(), String> {
+        let path = self.path(to, digest);
+        make_folder(path.parent().expect("a file is in a folder"))
+            .and_then(|()| upload.place(&path))
+            .map_err(|problem| format!("{}: {problem}", path.display()))
     }
 
     fn found(&self, repository: &Repository, digest: Digest, size: u64) -> Result<Found, String> {
@@ -323,11 +418,66 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn write(path: &Path, content: &[u8]) -> io::Result<()> {
-    // One that a crash left is overwritten.
-    let mut file = File::create(path)?;
-    file.write_all(content)?;
-    file.sync_all()
+fn list(db: &Connection, digest: &Digest, size: u64) -> rusqlite::Result<()> {
+    let file = "INSERT OR IGNORE INTO files VALUES (?, ?)";
+    db.execute(file, params![digest.to_string(), size])
+        .map(|_| ())
+}
+
+fn hold(db: &Connection, repository: &Repository, file: &Digest) -> rusqlite::Result<()> {
+    let held = "INSERT OR IGNORE INTO held VALUES (?, ?)";
+    db.execute(held, params![repository.name(), file.to_string()])
+        .map(|_| ())
+}
+
+/// Which of `needs` a repository does not have.
+fn missing(
+    db: &Connection,
+    repository: &Repository,
+    needs: &[Digest],
+) -> rusqlite::Result<Vec<Digest>> {
+    let there = "SELECT EXISTS (SELECT 1 FROM held WHERE repository = ?1 AND digest = ?2) \
+                 OR EXISTS (SELECT 1 FROM images WHERE repository = ?1 AND digest = ?2)";
+    let mut there = db.prepare_cached(there)?;
+    let mut missing = Vec::new();
+    for one in needs {
+        let what = params![repository.name(), one.to_string()];
+        if !there.query_row(what, |row| row.get(0))? {
+            missing.push(one.clone());
+        }
+    }
+    Ok(missing)
+}
+
+fn add(
+    db: &Connection,
+    repository: &Repository,
+    digest: &Digest,
+    image: &Image,
+    size: usize,
+    tags: &[Tag],
+) -> rusqlite::Result<()> {
+    list(db, digest, size as u64)?;
+    let (name, id) = (repository.name(), digest.to_string());
+    let one = "INSERT INTO images VALUES (?, ?, ?) \
+               ON CONFLICT DO UPDATE SET media_type = excluded.media_type";
+    db.execute(one, params![name, id, image.media_type])?;
+    let mut uses = db.prepare_cached("INSERT OR IGNORE INTO uses VALUES (?, ?, ?)")?;
+    for one in &image.needs {
+        uses.execute(params![name, id, one.to_string()])?;
+    }
+    if let Some(subject) = &image.subject {
+        let descriptor = image.descriptor(digest, size).to_string();
+        db.execute(
+            "INSERT OR REPLACE INTO referrers VALUES (?, ?, ?, ?, ?)",
+            params![name, subject.to_string(), id, image.kind, descriptor],
+        )?;
+    }
+    for tag in tags {
+        let tagged = "INSERT OR REPLACE INTO tags VALUES (?, ?, ?)";
+        db.execute(tagged, params![name, tag.as_str(), id])?;
+    }
+    Ok(())
 }
 
 /// Makes a folder and those that it is in, so that they are still there after a power cut.

@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use goodshed::name::{Digest, Repository};
+use goodshed::image::Image;
+use goodshed::name::{Algorithm, Digest, Repository};
 use goodshed::store::Store;
 use tempfile::TempDir;
 
@@ -43,34 +44,51 @@ pub fn repository(name: &str) -> Repository {
     name.parse().unwrap()
 }
 
-/// Adds a function with one file and gives the digests of the file and of the image.
-pub fn add(store: &Store, name: &str, content: &[u8], tags: &[&str]) -> (Digest, Digest) {
-    let to = repository(name);
-    let file = store.put_file(&to, content).unwrap();
-    let config = b"{\"architecture\":\"wasm\",\"os\":\"wasip2\"}";
-    let about = store.put_file(&to, config).unwrap();
-    let image = serde_json::json!({
+pub fn put_file(store: &Store, to: &Repository, content: &[u8]) -> Digest {
+    let digest = Digest::of(Algorithm::Sha256, content);
+    let mut upload = store.begin(to, Algorithm::Sha256).unwrap().1;
+    upload.add(content).unwrap();
+    assert!(store.finish(to, upload, &digest).unwrap());
+    digest
+}
+
+pub fn put_image(store: &Store, to: &Repository, content: &[u8], tags: &[&str]) -> Digest {
+    let digest = Digest::of(Algorithm::Sha256, content);
+    let image = Image::parse(None, content).unwrap();
+    let tags: Vec<_> = tags.iter().map(|tag| tag.parse().unwrap()).collect();
+    let missing = store.put_image(to, &digest, &image, content, &tags);
+    assert_eq!(missing.unwrap(), []);
+    digest
+}
+
+pub const CONFIG: &[u8] = b"{\"architecture\":\"wasm\",\"os\":\"wasip2\"}";
+
+/// A function whose code is `content`, as an image.
+pub fn function(content: &[u8]) -> serde_json::Value {
+    let digest = |content| Digest::of(Algorithm::Sha256, content).to_string();
+    serde_json::json!({
         "schemaVersion": 2,
         "mediaType": IMAGE,
         "config": {
             "mediaType": "application/vnd.wasm.config.v0+json",
-            "digest": about.to_string(),
-            "size": config.len(),
+            "digest": digest(CONFIG),
+            "size": CONFIG.len(),
         },
         "layers": [{
             "mediaType": "application/wasm",
-            "digest": file.to_string(),
+            "digest": digest(content),
             "size": content.len(),
         }],
-    });
-    let image = image.to_string();
-    let image = image.as_bytes();
-    let digest = store.put_image(&to, IMAGE, image, None).unwrap();
-    for tag in tags {
-        let tag = tag.parse().unwrap();
-        store.put_image(&to, IMAGE, image, Some(&tag)).unwrap();
-    }
-    (file, digest)
+    })
+}
+
+/// Adds a function with one file and gives the digests of the file and of the image.
+pub fn add(store: &Store, name: &str, content: &[u8], tags: &[&str]) -> (Digest, Digest) {
+    let to = repository(name);
+    let file = put_file(store, &to, content);
+    put_file(store, &to, CONFIG);
+    let image = function(content).to_string();
+    (file, put_image(store, &to, image.as_bytes(), tags))
 }
 
 impl Shed {
@@ -138,6 +156,14 @@ impl Shed {
 
     pub fn send(&self, method: &str, path: &str, headers: &str) -> Reply {
         reply(self.open(method, path, headers))
+    }
+
+    /// Sends a request with a body. The answer may come before all of it was taken.
+    pub fn push(&self, method: &str, path: &str, headers: &str, body: &[u8]) -> Reply {
+        let headers = format!("content-length: {}\r\n{headers}", body.len());
+        let mut stream = self.open(method, path, &headers);
+        let _ = stream.write_all(body);
+        reply(stream)
     }
 
     pub fn get(&self, path: &str) -> Reply {

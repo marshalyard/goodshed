@@ -16,7 +16,7 @@ fn add_container(store: &Store, name: &str, tag: &str) -> Digest {
     let to = repository(name);
     // The end of a tar file is two empty blocks.
     let layer = vec![0; 1024];
-    let layer_digest = store.put_file(&to, &layer).unwrap().to_string();
+    let layer_digest = put_file(store, &to, &layer).to_string();
     let config = json!({
         "architecture": if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" },
         "os": "linux",
@@ -24,7 +24,7 @@ fn add_container(store: &Store, name: &str, tag: &str) -> Digest {
         "rootfs": { "type": "layers", "diff_ids": [layer_digest] },
     });
     let config = config.to_string();
-    let config_digest = store.put_file(&to, config.as_bytes()).unwrap().to_string();
+    let config_digest = put_file(store, &to, config.as_bytes()).to_string();
     let image = json!({
         "schemaVersion": 2,
         "mediaType": IMAGE,
@@ -39,16 +39,12 @@ fn add_container(store: &Store, name: &str, tag: &str) -> Digest {
             "size": layer.len(),
         }],
     });
-    let image = image.to_string();
-    let tag = tag.parse().unwrap();
-    store
-        .put_image(&to, IMAGE, image.as_bytes(), Some(&tag))
-        .unwrap()
+    put_image(store, &to, image.to_string().as_bytes(), &[tag])
 }
 
 #[test]
 #[ignore = "needs Docker"]
-fn docker_signs_in_and_pulls() {
+fn docker_signs_in_pulls_and_pushes() {
     let mut digest = None;
     let shed = Shed::new(", password: secret", |store| {
         digest = Some(add_container(store, "shop/empty", "v1"));
@@ -83,6 +79,17 @@ fn docker_signs_in_and_pulls() {
         let label = "{{ index .Config.Labels \"made-by\" }}";
         let seen = docker(&["image", "inspect", "-f", label, &image], "");
         assert_eq!(String::from_utf8_lossy(&seen.stdout).trim(), "goodshed");
+        // To another repository, which has none of its files yet, and once more when it has them.
+        for to in ["shop/copy", "shop/copy", "other/copy"] {
+            let copy = format!("{}/{to}:v1", shed.address);
+            docker(&["tag", &image, &copy], "");
+            let pushed = docker(&["push", &copy], "");
+            assert!(pushed.status.success(), "{pushed:?}");
+            docker(&["image", "rm", &copy], "");
+            let pulled = docker(&["pull", &copy], "");
+            assert!(pulled.status.success(), "{pulled:?}");
+            docker(&["image", "rm", &copy], "");
+        }
         docker(&["image", "rm", &image], "");
     }
     assert!(!docker(&["pull", &at(":v2")], "").status.success());

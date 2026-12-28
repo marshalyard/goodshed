@@ -6,7 +6,7 @@
 use std::fmt::{self, Display, Write};
 use std::str::FromStr;
 
-use ring::digest::{digest, SHA256, SHA512};
+use ring::digest::{Context, SHA256, SHA512};
 use telegraph::tenant::{key, DEFAULT};
 
 const LONGEST_TENANT: usize = 63;
@@ -90,6 +90,18 @@ impl FromStr for Tag {
     }
 }
 
+impl FromStr for Algorithm {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "sha256" => Ok(Self::Sha256),
+            "sha512" => Ok(Self::Sha512),
+            _ => Err("a digest is made with sha256 or sha512"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
     Sha256,
@@ -114,15 +126,9 @@ pub struct Digest {
 
 impl Digest {
     pub fn of(algorithm: Algorithm, content: &[u8]) -> Self {
-        let hash = match algorithm {
-            Algorithm::Sha256 => digest(&SHA256, content),
-            Algorithm::Sha512 => digest(&SHA512, content),
-        };
-        let mut hex = String::new();
-        for byte in hash.as_ref() {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        Self { algorithm, hex }
+        let mut hash = Hash::new(algorithm);
+        hash.add(content);
+        hash.digest()
     }
 
     pub fn algorithm(&self) -> Algorithm {
@@ -159,6 +165,41 @@ impl FromStr for Digest {
             algorithm,
             hex: hex.into(),
         })
+    }
+}
+
+/// Computes a digest bit by bit.
+#[derive(Clone)]
+pub struct Hash {
+    algorithm: Algorithm,
+    so_far: Context,
+}
+
+impl Hash {
+    pub fn new(algorithm: Algorithm) -> Self {
+        let so_far = Context::new(match algorithm {
+            Algorithm::Sha256 => &SHA256,
+            Algorithm::Sha512 => &SHA512,
+        });
+        Self { algorithm, so_far }
+    }
+
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        self.so_far.update(bytes);
+    }
+
+    /// The digest of what was added so far. More can still follow.
+    pub fn digest(&self) -> Digest {
+        let mut hex = String::new();
+        for byte in self.so_far.clone().finish().as_ref() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let algorithm = self.algorithm;
+        Digest { algorithm, hex }
     }
 }
 
