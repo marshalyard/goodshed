@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use telegraph::connection::Times;
+use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::process;
 use telegraph::trace::Tracer;
@@ -68,9 +69,11 @@ async fn serve(config: Config, store: Store) -> Result<(), String> {
             .map_err(|error| error.to_string())?,
         None => Tracer::off(),
     };
+    let deletions = Deletions::default();
     let access = match (&config.stationmaster, &config.password) {
         (Some(settings), _) => {
-            let opened = Guard::open("goodshed", settings, &config.storage, Times::default());
+            let (folder, times) = (&config.storage, Times::default());
+            let opened = Guard::open_removing("goodshed", settings, folder, times, &deletions);
             let (guard, follow) = opened.await.map_err(|error| error.to_string())?;
             tokio::spawn(follow);
             let me = guard.identity();
@@ -83,7 +86,7 @@ async fn serve(config: Config, store: Store) -> Result<(), String> {
             Access::Everyone
         }
     };
-    let server = Server::bind(&config, access, store, tracer.clone())
+    let server = Server::bind(&config, access, store.removing(deletions), tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.

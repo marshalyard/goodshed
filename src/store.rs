@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use telegraph::deletion::Deletions;
 
 use crate::clean::names;
 use crate::image::Image;
@@ -96,6 +97,10 @@ pub struct Store {
     limits: Limits,
     /// Of the tenants that did something since the start.
     spaces: Mutex<HashMap<String, Arc<Space>>>,
+    /// The tenants of which nothing is to be kept.
+    pub(crate) deletions: Deletions,
+    /// How many are at work in each tenant.
+    inside: Mutex<HashMap<String, usize>>,
     /// Held for as long as this is there.
     _lock: File,
 }
@@ -124,6 +129,8 @@ impl Store {
             uploads: Uploads::default(),
             limits: Limits::default(),
             spaces: Mutex::default(),
+            deletions: Deletions::default(),
+            inside: Mutex::default(),
             _lock: lock,
         })
     }
@@ -132,6 +139,58 @@ impl Store {
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Keeps nothing of the tenants that `deletions` says were deleted.
+    pub fn removing(mut self, deletions: Deletions) -> Self {
+        self.deletions = deletions;
+        self
+    }
+
+    /// Whoever reads or writes in a tenant holds this while they do, so that its folder is not removed
+    /// under them, or made again after that. `None` if the tenant was deleted.
+    pub(crate) fn enter(&self, tenant: &str) -> Option<Inside<'_>> {
+        let mut inside = self.inside();
+        // With the lock held, or a removal could begin in between.
+        if self.deletions.is_deleted(tenant) {
+            return None;
+        }
+        *inside.entry(tenant.into()).or_default() += 1;
+        Some(Inside {
+            store: self,
+            tenant: tenant.into(),
+        })
+    }
+
+    /// Removes the folder of a deleted tenant. `false` if someone is still at work in it.
+    pub(crate) fn remove_tenant(&self, tenant: &str) -> Result<bool, String> {
+        if self.inside().contains_key(tenant) {
+            return Ok(false);
+        }
+        let open = |open: &Mutex<HashMap<String, Database>>| {
+            open.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(tenant)
+        };
+        drop(open(&self.open));
+        let mut spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        spaces.remove(tenant);
+        drop(spaces);
+        let folder = self.tenants.join(tenant);
+        self.uploads.forget(&folder);
+        let wrong = |problem: io::Error| format!("{}: {problem}", folder.display());
+        match fs::remove_dir_all(&folder) {
+            Err(problem) if problem.kind() != io::ErrorKind::NotFound => Err(wrong(problem)),
+            // So that it stays gone after a power cut.
+            _ => File::open(&self.tenants)
+                .and_then(|tenants| tenants.sync_all())
+                .map_err(wrong)
+                .map(|()| true),
+        }
+    }
+
+    fn inside(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.inside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The space of a tenant. What it has is added up the first time. The database must not be locked
@@ -498,6 +557,24 @@ impl Store {
         let db = Arc::new(Mutex::new(db));
         open.insert(tenant.into(), db.clone());
         Ok(Some(db))
+    }
+}
+
+/// Someone at work in a tenant.
+pub(crate) struct Inside<'a> {
+    store: &'a Store,
+    tenant: String,
+}
+
+impl Drop for Inside<'_> {
+    fn drop(&mut self) {
+        let mut inside = self.store.inside();
+        if let Some(count) = inside.get_mut(&self.tenant) {
+            *count -= 1;
+            if *count == 0 {
+                inside.remove(&self.tenant);
+            }
+        }
     }
 }
 

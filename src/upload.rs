@@ -83,6 +83,12 @@ impl From<rusqlite::Error> for Trouble {
 }
 
 impl Uploads {
+    /// Drops what is known of the uploads under `folder`.
+    pub(crate) fn forget(&self, folder: &Path) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|path, _| !path.starts_with(folder));
+    }
+
     /// Starts an upload in the space of its tenant.
     pub fn begin(
         &self,

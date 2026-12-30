@@ -127,6 +127,9 @@ curl -X DELETE http://localhost:8070/v2/shop/alpine/manifests/sha256:4b1d…  # 
 - An image type that names its files in fields other than `config`, `layers`, `blobs` and `manifests` can be stored, but
   goodshed does not know that it uses them, and cleans them up.
 
+**A deleted tenant** loses all of it. When stationmaster says that a tenant was deleted, goodshed refuses every
+request for it with `404`, waits for those that are still running, and removes its folder: images, files and uploads.
+
 ## Limits
 
 | Setting | Default | More gets |

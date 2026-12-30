@@ -31,6 +31,8 @@ use crate::space::{free, NoSpace, Turn};
 use crate::store::{Found, Store};
 use crate::upload::{Trouble, Upload};
 
+/// Between two looks at whether a deleted tenant can be removed.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 128;
 const API: &str = "/v2/";
@@ -208,7 +210,39 @@ impl Server {
         });
         tokio::select! {
             () = serve => {}
-            () = keep_clean(self.shared, self.keep_unused) => {}
+            () = keep_clean(self.shared.clone(), self.keep_unused) => {}
+            () = remove_deleted(self.shared) => {}
+        }
+    }
+}
+
+/// Removes what deleted tenants had. Never returns.
+async fn remove_deleted(shared: Arc<Shared>) {
+    let deletions = shared.store.deletions.clone();
+    loop {
+        let shared = shared.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let deletions = &shared.store.deletions;
+            for tenant in deletions.wanted() {
+                match shared.store.remove_tenant(&tenant) {
+                    Ok(true) => {
+                        eprintln!("removed what the deleted tenant {tenant} had");
+                        deletions.done(&tenant);
+                    }
+                    Ok(false) => {}
+                    Err(problem) => {
+                        eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                        deletions.failed(&tenant, &problem);
+                    }
+                }
+            }
+        });
+        // If it panicked, that is in the log, and it tries again.
+        let _ = work.await;
+        // Also without being asked, as a request that still runs holds it up.
+        tokio::select! {
+            () = deletions.asked() => {}
+            () = sleep(LOOK_EVERY) => {}
         }
     }
 }
@@ -224,6 +258,9 @@ async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
                 Vec::new()
             });
             for tenant in tenants {
+                let Some(_inside) = shared.store.enter(&tenant) else {
+                    continue;
+                };
                 match shared.store.clean(&tenant, keep) {
                     Ok(cleaned) if cleaned == Cleaned::default() => {}
                     Ok(cleaned) => {
@@ -320,6 +357,11 @@ fn handle(
     let action = target.action(&head.method);
     let allowed = shared.access.allow(&caller, action, &repository);
     allowed.map_err(refused)?;
+    // Held until the request has been dealt with. After the permission, so that a stranger learns
+    // nothing of what was here.
+    let Some(_inside) = shared.store.enter(repository.tenant()) else {
+        return Err(unknown("NAME_UNKNOWN", "tenant"));
+    };
     let asked = Asked {
         shared,
         head,
