@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use telegraph::deletion::Deletions;
+use telegraph::warn;
 
 use crate::clean::names;
 use crate::image::Image;
@@ -261,7 +262,7 @@ impl Store {
         // Before looking. If a cleaning comes in between, the file is gone, and the answer says so.
         if let Err(problem) = see(&lock(&db), digest) {
             // Such as a full disk, which is no reason to refuse to read.
-            eprintln!("warning: {digest} may be cleaned up too early: {problem}");
+            warn!(about: &repository.about(), "{digest} may be cleaned up too early: {problem}");
         }
         self.file(repository, digest)
     }

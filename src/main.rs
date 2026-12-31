@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use telegraph::connection::Times;
 use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
-use telegraph::process;
+use telegraph::log::{self, Shipper};
 use telegraph::trace::Tracer;
+use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
 
 use goodshed::access::Access;
@@ -70,45 +71,62 @@ async fn serve(config: Config, store: Store) -> Result<(), String> {
         None => Tracer::off(),
     };
     let deletions = Deletions::default();
+    let mut me = None;
     let access = match (&config.stationmaster, &config.password) {
         (Some(settings), _) => {
             let (folder, times) = (&config.storage, Times::default());
             let opened = Guard::open_removing("goodshed", settings, folder, times, &deletions);
             let (guard, follow) = opened.await.map_err(|error| error.to_string())?;
             tokio::spawn(follow);
-            let me = guard.identity();
-            eprintln!("{} has the public key {}", me.name, me.key.public());
+            me = Some(guard.identity().clone());
             Access::Policies(Box::new(guard))
         }
         (None, Some(password)) => Access::Password(password.clone()),
-        (None, None) => {
-            eprintln!("warning: no password is set, so everyone on this machine may use goodshed");
-            Access::Everyone
-        }
+        (None, None) => Access::Everyone,
     };
+    let shipper = match &config.logbook {
+        Some(logbook) => {
+            let shipper = Shipper::start(&logbook.url, "goodshed", me.clone())
+                .map_err(|error| format!("logbook: {error}"))?;
+            log::send_to(shipper.clone());
+            Some(shipper)
+        }
+        None => None,
+    };
+    if let Some(me) = &me {
+        info!("{} has the public key {}", me.name, me.key.public());
+    }
+    if matches!(access, Access::Everyone) {
+        warn!("no password is set, so everyone on this machine may use goodshed");
+    }
     let server = Server::bind(&config, access, store.removing(deletions), tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
-    eprintln!("listening on {address}");
+    info!("listening on {address}");
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
     loop {
         tokio::select! {
-            () = hang_up.asked() => eprintln!("a change of the config needs a restart"),
+            () = hang_up.asked() => warn!("a change of the config needs a restart"),
             () = end.asked() => break,
         }
     }
-    eprintln!("stopping");
+    info!("stopping");
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
-        // After the last spans have ended.
-        tracer.flush().await;
+        // After the last spans have ended and the last lines were written.
+        let lines = async {
+            if let Some(shipper) = &shipper {
+                shipper.flush().await;
+            }
+        };
+        tokio::join!(tracer.flush(), lines);
     };
     end.finish(finish, "cutting off requests that still run")
         .await;

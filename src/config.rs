@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
-pub use telegraph::config::{Errors, Tracing};
+use telegraph::config::{
+    address, duration, parse, size, Check, LogbookFile, StationmasterFile, TracingFile,
+};
+pub use telegraph::config::{Errors, Logbook, Tracing};
 use telegraph::guard::Settings;
 
 use crate::space::Limits;
@@ -25,6 +27,8 @@ pub struct Config {
     pub limits: Limits,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+    /// Where goodshed's own lines go, besides standard error.
+    pub logbook: Option<Logbook>,
 }
 
 // The file as written, before checking.
@@ -41,6 +45,7 @@ struct File {
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
+    logbook: Option<LogbookFile>,
 }
 
 #[derive(Default, Deserialize)]
@@ -112,6 +117,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         check.fail("limits.uploads", "must be at least 1");
     }
     let tracing = check.tracing(file.tracing);
+    let logbook = file.logbook.and_then(|raw| check.logbook(raw));
     check.finish(Config {
         listen,
         password,
@@ -120,5 +126,6 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         keep_unused,
         limits,
         tracing,
+        logbook,
     })
 }

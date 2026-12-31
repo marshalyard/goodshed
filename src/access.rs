@@ -70,7 +70,7 @@ impl Access {
         let (Self::Policies(guard), Some(name)) = (self, &caller.name) else {
             return Ok(());
         };
-        let resource = format!("goodshed:{}:repository/{}", on.tenant(), on.name());
+        let resource = on.about();
         let resource = resource
             .parse()
             .map_err(|problem| (StatusCode::BAD_REQUEST, problem))?;

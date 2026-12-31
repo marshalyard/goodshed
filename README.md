@@ -224,6 +224,18 @@ the restored one at the same time with stationmaster, as both have the same key.
 - At most 128 connections are served at once. A client that sends nothing, or takes nothing of what is sent, for
   30 seconds is disconnected.
 
+## Logs
+
+With `logbook:` set, what goodshed says on standard error goes to [logbook](https://github.com/marshalyard/logbook) too.
+A push or a delete is a line about its repository, `goodshed:<tenant>:repository/<name>`, so those whom a policy lets
+can read who did it.
+
+```yaml
+logbook: { url: http://logbook:8030 }
+```
+
+With stationmaster, goodshed signs the lines as itself.
+
 ## Tests
 
 ```sh

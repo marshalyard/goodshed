@@ -20,6 +20,11 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// The full name, as policies and lines about it have it.
+    pub fn about(&self) -> String {
+        format!("goodshed:{}:repository/{}", self.tenant, self.name)
+    }
+
     pub fn tenant(&self) -> &str {
         &self.tenant
     }

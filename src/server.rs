@@ -16,6 +16,7 @@ use hyper::body::{Body, Incoming};
 use serde_json::json;
 use telegraph::server::{answer, operate, serve};
 use telegraph::trace::{Context, Kind as SpanKind, Tracer};
+use telegraph::{error, info};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::time::{sleep, timeout};
@@ -226,12 +227,12 @@ async fn remove_deleted(shared: Arc<Shared>) {
             for tenant in deletions.wanted() {
                 match shared.store.remove_tenant(&tenant) {
                     Ok(true) => {
-                        eprintln!("removed what the deleted tenant {tenant} had");
+                        info!("removed what the deleted tenant {tenant} had");
                         deletions.done(&tenant);
                     }
                     Ok(false) => {}
                     Err(problem) => {
-                        eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                        error!("cannot remove tenant {tenant}: {problem}");
                         deletions.failed(&tenant, &problem);
                     }
                 }
@@ -254,7 +255,7 @@ async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
         let shared = shared.clone();
         let work = tokio::task::spawn_blocking(move || {
             let tenants = shared.store.all_tenants().unwrap_or_else(|problem| {
-                eprintln!("error: cannot clean up: {problem}");
+                error!("cannot clean up: {problem}");
                 Vec::new()
             });
             for tenant in tenants {
@@ -270,12 +271,12 @@ async fn keep_clean(shared: Arc<Shared>, keep: Duration) {
                             uploads,
                         } = cleaned;
                         shared.metrics.cleaned(&tenant, bytes);
-                        eprintln!(
+                        info!(
                             "cleaned up {tenant}: {files} unused files with {bytes} bytes, and \
                              {uploads} unfinished uploads"
                         );
                     }
-                    Err(problem) => eprintln!("error: cannot clean up {tenant}: {problem}"),
+                    Err(problem) => error!("cannot clean up {tenant}: {problem}"),
                 }
             }
         });
@@ -592,7 +593,7 @@ impl Asked<'_> {
                 refuse(StatusCode::FORBIDDEN, "DENIED", &text)
             }
             Trouble::DiskFull(problem) => {
-                eprintln!("error: a push was refused, as the disk is full: {problem}");
+                error!("a push was refused, as the disk is full: {problem}");
                 let text = "goodshed has no space left; try again later";
                 refuse(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", text)
             }
@@ -604,7 +605,7 @@ impl Asked<'_> {
     fn stop(&self, upload: &mut Upload, trouble: Trouble) -> Refusal {
         if matches!(trouble, Trouble::TooLarge(_) | Trouble::NoSpace(_)) {
             if let Err(problem) = upload.discard() {
-                eprintln!("error: cannot discard an upload: {problem}");
+                error!("cannot discard an upload: {problem}");
             }
         }
         self.trouble(trouble)
@@ -717,7 +718,7 @@ impl Asked<'_> {
         self.shared.metrics.pushed(tenant);
         let tags: Vec<_> = tags.iter().map(Tag::as_str).collect();
         let by = self.caller.by();
-        eprintln!("pushed {}@{digest} as {tags:?}{by}", self.repository);
+        info!(about: &self.repository.about(), "pushed {}@{digest} as {tags:?}{by}", self.repository);
         let mut answer = self.stored("manifests", &digest);
         if let Some(subject) = &image.subject {
             answer = with(answer, &OCI_SUBJECT, &subject.to_string());
@@ -733,7 +734,7 @@ impl Asked<'_> {
         let deleted = self.shared.store.delete_file(&self.repository, digest);
         self.deleted(&deleted.map_err(failed)?, "BLOB_UNKNOWN", "file")?;
         let by = self.caller.by();
-        eprintln!("deleted the file {digest} from {}{by}", self.repository);
+        info!(about: &self.repository.about(), "deleted the file {digest} from {}{by}", self.repository);
         Ok(empty(StatusCode::ACCEPTED))
     }
 
@@ -743,11 +744,11 @@ impl Asked<'_> {
         let by = self.caller.by();
         match reference {
             Reference::Tag(tag) => {
-                eprintln!("deleted the tag {}:{}{by}", self.repository, tag.as_str())
+                info!(about: &self.repository.about(), "deleted the tag {}:{}{by}", self.repository, tag.as_str())
             }
             Reference::Digest(digest) => {
                 self.shared.metrics.deleted(self.repository.tenant());
-                eprintln!("deleted {}@{digest}{by}", self.repository);
+                info!(about: &self.repository.about(), "deleted {}@{digest}{by}", self.repository);
             }
         }
         Ok(empty(StatusCode::ACCEPTED))
@@ -971,7 +972,7 @@ fn unknown(code: &'static str, what: &str) -> Refusal {
 
 /// The reason is for the log, not for the caller.
 fn failed(problem: String) -> Refusal {
-    eprintln!("error: {problem}");
+    error!("{problem}");
     refuse(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", "it failed")
 }
 
